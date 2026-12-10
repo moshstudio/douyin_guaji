@@ -59,6 +59,79 @@ class _LineQueue:
         return False
 
 
+class _KeywordEditor(tk.Frame):
+    """一条一条添加、删除，不再用多行文本。"""
+
+    def __init__(self, parent, items):
+        super().__init__(parent, bg="#eef1f4")
+        wrap = tk.Frame(self, bg="#ffffff", highlightbackground="#d5dbe3", highlightthickness=1)
+        wrap.pack(fill="both", expand=True)
+        self.listbox = tk.Listbox(
+            wrap, bd=0, highlightthickness=0, activestyle="none",
+            font=("Microsoft YaHei UI", 11), fg="#1c2430", bg="#ffffff",
+            selectbackground="#1d4f91", selectforeground="#ffffff",
+            selectmode="extended", exportselection=False,
+        )
+        scroll = ttk.Scrollbar(wrap, command=self.listbox.yview)
+        self.listbox.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.listbox.pack(side="left", fill="both", expand=True)
+        for item in items:
+            self.listbox.insert("end", item)
+
+        row = tk.Frame(self, bg="#eef1f4")
+        row.pack(fill="x", pady=(8, 0))
+        self.entry = tk.Entry(
+            row, font=("Microsoft YaHei UI", 11), fg="#1c2430", bg="#ffffff",
+            relief="flat", highlightthickness=1, highlightbackground="#d5dbe3",
+            highlightcolor="#1d4f91",
+        )
+        self.entry.pack(side="left", fill="x", expand=True, ipady=4)
+        self.entry.bind("<Return>", self.add_text)
+        tk.Button(
+            row, text="添加", command=self.add_text,
+            font=("Microsoft YaHei UI", 10), fg="#ffffff", bg="#1d4f91",
+            activeforeground="#ffffff", activebackground="#1d4f91",
+            relief="flat", padx=12, pady=4, cursor="hand2",
+        ).pack(side="left", padx=(8, 0))
+        tk.Button(
+            row, text="删除", command=self.delete_selected,
+            font=("Microsoft YaHei UI", 10), fg="#ffffff", bg="#9a3412",
+            activeforeground="#ffffff", activebackground="#9a3412",
+            relief="flat", padx=12, pady=4, cursor="hand2",
+        ).pack(side="left", padx=(8, 0))
+        self.listbox.bind("<Delete>", self.delete_selected)
+
+    def items(self):
+        return [str(item).strip() for item in self.listbox.get(0, "end") if str(item).strip()]
+
+    def add_text(self, _event=None):
+        text = self.entry.get().strip()
+        if not text:
+            return "break"
+        existing = self.items()
+        if text in existing:
+            self.listbox.selection_clear(0, "end")
+            self.listbox.selection_set(existing.index(text))
+            self.listbox.see(existing.index(text))
+            self.entry.delete(0, "end")
+            return "break"
+        self.listbox.insert("end", text)
+        self.listbox.selection_clear(0, "end")
+        self.listbox.selection_set("end")
+        self.listbox.see("end")
+        self.entry.delete(0, "end")
+        return "break"
+
+    def delete_selected(self, _event=None):
+        selected = list(self.listbox.curselection())
+        if not selected:
+            return "break"
+        for index in reversed(selected):
+            self.listbox.delete(index)
+        return "break"
+
+
 class App:
     def __init__(self):
         self.lines = queue.Queue()
@@ -131,7 +204,11 @@ class App:
         self.pause_button = self._button(actions, "暂停", self._pause, "#9a6b12")
         self.resume_button = self._button(actions, "继续", self._resume, "#1d4f91")
         self.restart_button = self._button(actions, "重新开始", self._restart, "#9a3412")
-        for button in (self.start_button, self.pause_button, self.resume_button, self.restart_button):
+        self.settings_button = self._button(actions, "设置", self._open_settings, "#334155")
+        for button in (
+            self.start_button, self.pause_button, self.resume_button,
+            self.restart_button, self.settings_button,
+        ):
             button.pack(side="left", padx=(0, 8))
 
         body = tk.Frame(self.root, bg="#eef1f4", padx=16, pady=0)
@@ -241,6 +318,67 @@ class App:
 
     def _restart(self):
         control.request_restart()
+
+    def _open_settings(self):
+        """刷视频评论可增删。福袋不再按奖品关键词筛选。"""
+        from douyin_guaji.paths import load_settings, save_settings
+
+        settings = load_settings()
+        dialog = tk.Toplevel(self.root)
+        dialog.title("设置")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.configure(bg="#eef1f4")
+        dialog.geometry("560x480")
+        dialog.minsize(480, 400)
+
+        tk.Label(
+            dialog, text="只要是福袋就参与。关注直播间按添加顺序轮换。",
+            bg="#eef1f4", fg="#1c2430", font=("Microsoft YaHei UI", 11, "bold"),
+        ).pack(anchor="w", padx=16, pady=(16, 8))
+
+        notebook = ttk.Notebook(dialog)
+        notebook.pack(fill="both", expand=True, padx=16)
+
+        def add_page(title, key, hint):
+            page = tk.Frame(notebook, bg="#eef1f4")
+            notebook.add(page, text=title)
+            tk.Label(
+                page, text=hint, bg="#eef1f4", fg="#526070",
+                font=("Microsoft YaHei UI", 10), wraplength=480, justify="left",
+            ).pack(anchor="w", padx=12, pady=(12, 8))
+            value = settings.get(key) or []
+            items = [str(item).strip() for item in value if str(item).strip()] if isinstance(value, list) else []
+            editor = _KeywordEditor(page, items)
+            editor.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+            return editor
+
+        follow_editor = add_page(
+            "关注直播间",
+            "followed_lives",
+            "当前这场停播，或 2 分钟没有福袋，就关掉并按顺序看下一家。都没有就去搜索；搜索的也不行，再从名单重新看。",
+        )
+        comment_editor = add_page(
+            "刷视频评论",
+            "video_comment",
+            "刷视频时随机发一条。输入后点「添加」，选中后点「删除」。",
+        )
+
+        def save():
+            settings["followed_lives"] = follow_editor.items()
+            settings["video_comment"] = comment_editor.items()
+            path = save_settings(settings)
+            self._append(f"设置已保存：{path}")
+            dialog.destroy()
+
+        bar = tk.Frame(dialog, bg="#eef1f4")
+        bar.pack(fill="x", padx=16, pady=16)
+        tk.Button(
+            bar, text="保存", command=save,
+            font=("Microsoft YaHei UI", 11), fg="#ffffff", bg="#1f7a4d",
+            activeforeground="#ffffff", activebackground="#1f7a4d",
+            relief="flat", padx=16, pady=6, cursor="hand2",
+        ).pack(side="right")
 
     def _choose_device(self, choices):
         done = threading.Event()

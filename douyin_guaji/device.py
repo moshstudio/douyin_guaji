@@ -18,9 +18,8 @@ import numpy as np
 import logging
 import re
 import random
-import json
 
-from douyin_guaji.paths import PIC_DIR, TARGET_PIC_DIR, resolve_config
+from douyin_guaji.paths import PIC_DIR, TARGET_PIC_DIR
 
 # 窗口程序里跑 adb 时不要弹出黑控制台。
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -168,16 +167,11 @@ class DeviceController:
         battery_info_string = _command_output(
             ["adb", "-s", device_id, "shell", "dumpsys", "battery"]
         )
-        location = re.search('level:', battery_info_string)
-        span = location.span()
-        start, end = span
-        start = end + 1
-        for i in range(5):
-            end += 1
-            if battery_info_string[end] == "\n":
-                break
-        battery_level = battery_info_string[start:end]  # 第几个到第几个中间接冒号
-        battery_level = int(battery_level)
+        location = re.search(r'level:\s*(\d+)', battery_info_string or '')
+        if not location:
+            print("未读到电量，按100继续")
+            return 100
+        battery_level = int(location.group(1))
         print("设备当前电量为{}".format(battery_level))
         return battery_level
 
@@ -208,8 +202,12 @@ class DeviceController:
         base = PIC_DIR if target in ('', False) else PIC_DIR / target
         base.mkdir(parents=True, exist_ok=True)
         filename = 'cut.png' if name == '' else f'{name}.png'
-        with Image.open(base / 'screenshot.png') as pic:
-            pic.crop((left_up[0], left_up[1], right_down[0], right_down[1])).save(base / filename)
+        try:
+            with Image.open(base / 'screenshot.png') as pic:
+                pic.crop((left_up[0], left_up[1], right_down[0], right_down[1])).save(base / filename)
+        except OSError as exc:
+            print(f"裁剪截图失败：{exc}")
+            return False
         return True
 
     def _ocr_items(self, x0=0, y0=0, x1=None, y1=None):
@@ -235,24 +233,65 @@ class DeviceController:
             return [], x0, y0
         return result[0], x0, y0
 
-    def find_text_center(self, keywords, x0=0, y0=0, x1=None, y1=None):
-        """在当前截图里查找关键词，返回最靠下的那处文字中心（实际像素坐标）"""
+    def _ocr_line(self, item):
+        """拆一条识别结果。空结果或结构不完整时返回 None。"""
+        if not item or not isinstance(item, (list, tuple)) or len(item) < 2:
+            return None
+        box, payload = item[0], item[1]
+        if not box or not payload:
+            return None
+        if isinstance(payload, (list, tuple)):
+            if not payload or payload[0] is None:
+                return None
+            text = str(payload[0])
+        else:
+            text = str(payload)
+        if not text or not isinstance(box, (list, tuple)):
+            return None
+        try:
+            cx = int(sum(point[0] for point in box) / 4)
+            cy = int(sum(point[1] for point in box) / 4)
+            width = max(point[0] for point in box) - min(point[0] for point in box)
+        except (TypeError, IndexError, ZeroDivisionError):
+            return None
+        return text, cx, cy, width
+
+    def list_ocr_texts(self, x0=0, y0=0, x1=None, y1=None):
+        """识别区域文字，返回 [(文字, 中心x, 中心y), ...]，坐标为实际像素。"""
+        items, x0, y0 = self._ocr_items(x0, y0, x1, y1)
+        results = []
+        for item in items:
+            parsed = self._ocr_line(item)
+            if not parsed:
+                continue
+            text, cx, cy, _width = parsed
+            results.append((text, cx + x0, cy + y0))
+        return results
+
+    def find_text_center(self, keywords, x0=0, y0=0, x1=None, y1=None, prefer='bottom'):
+        """在当前截图里查找关键词，返回文字中心（实际像素坐标）。
+        prefer='bottom' 取最靠下更宽的；prefer='top' 取最靠上的。
+        """
         items, x0, y0 = self._ocr_items(x0, y0, x1, y1)
         if not items:
             return None
         best = None
         compact_keywords = [re.sub(r'\s+', '', keyword) for keyword in keywords if keyword]
         for item in items:
-            text = item[1][0]
+            parsed = self._ocr_line(item)
+            if not parsed:
+                continue
+            text, cx, cy, box_width = parsed
+            cx += x0
+            cy += y0
             compact_text = re.sub(r'\s+', '', text)
             if not any(keyword in compact_text for keyword in compact_keywords):
                 continue
-            box = item[0]
-            cx = int(sum(point[0] for point in box) / 4) + x0
-            cy = int(sum(point[1] for point in box) / 4) + y0
-            box_width = max(point[0] for point in box) - min(point[0] for point in box)
-            # 优先更靠下、更宽的按钮，避开详情里的小字说明
-            score = (cy, box_width)
+            if prefer == 'top':
+                score = (-cy, box_width)
+            else:
+                # 优先更靠下、更宽的按钮，避开详情里的小字说明
+                score = (cy, box_width)
             if best is None or score > best[0]:
                 best = (score, text, cx, cy)
         if best is None:
@@ -267,7 +306,10 @@ class DeviceController:
         compact_keywords = [(keyword, re.sub(r'\s+', '', keyword)) for keyword in keywords if keyword]
         found = []
         for item in items:
-            compact_text = re.sub(r'\s+', '', item[1][0])
+            parsed = self._ocr_line(item)
+            if not parsed:
+                continue
+            compact_text = re.sub(r'\s+', '', parsed[0])
             for keyword, compact_keyword in compact_keywords:
                 if keyword not in found and compact_keyword in compact_text:
                     found.append(keyword)
@@ -276,34 +318,40 @@ class DeviceController:
     def analyse_pic_word(self, picname='', change_color=0):
         """识别图像中的文字, change_color=1或2为不同的二值化模式，其他不做处理"""
         filename = 'cut.png' if picname == '' else f'{picname}.png'
-        with Image.open(PIC_DIR / filename) as source:
-            gray = source.convert('L')
-            img = gray
-            if change_color == 1:
-                img = gray.point(lambda x: 0 if x < 128 else 255)  # 二值化
-            elif change_color == 2:
-                img = gray.point(lambda x: 0 if x < 180 else 255)  # 二值化
-            try:
-                img_np = np.array(img)
-            finally:
-                if img is not gray:
-                    img.close()
-                gray.close()
-            result = self._recognize(img_np)
-            del img_np
-        if result == [None]:
+        try:
+            with Image.open(PIC_DIR / filename) as source:
+                gray = source.convert('L')
+                img = gray
+                if change_color == 1:
+                    img = gray.point(lambda x: 0 if x < 128 else 255)  # 二值化
+                elif change_color == 2:
+                    img = gray.point(lambda x: 0 if x < 180 else 255)  # 二值化
+                try:
+                    img_np = np.array(img)
+                finally:
+                    if img is not gray:
+                        img.close()
+                    gray.close()
+                result = self._recognize(img_np)
+                del img_np
+        except OSError as exc:
+            print(f"识别截图失败：{exc}")
             return ''
-        return self.extract_ocr_content(result)
+        return self.extract_ocr_content(result) or ''
 
     def extract_ocr_content(self, content):
-        """对OCR识别到的内容进行取值和拼接，变成完整的一段内容"""
-        ocr_result = content or []
+        """对OCR识别到的内容进行取值和拼接，变成完整的一段内容。没有文字时返回空字符串。"""
+        if not content or content == [None]:
+            return ''
+        lines = content[0] if isinstance(content, (list, tuple)) else None
+        if not lines:
+            return ''
         extracted_content = []
-        for item in ocr_result[0]:  # item 的结构为 [位置信息, (识别内容, 置信度)]
-            extracted_content.append(item[1][0])
-        contains = ''.join(context for context in extracted_content if context)
-        # print(contain)
-        return contains
+        for item in lines:
+            parsed = self._ocr_line(item)
+            if parsed and parsed[0]:
+                extracted_content.append(parsed[0])
+        return ''.join(extracted_content)
 
     def delay(self, seconds=1):
         """分段等待，方便中途暂停或重新开始。暂停期间不计时。"""
@@ -393,6 +441,51 @@ class DeviceController:
         except Exception:
             _adb(["adb", "-s", device_id, "shell", "input", "text", "good!"])
 
+    def clear_focused_text(self, device_id, times=40):
+        """把当前输入框里的字删掉。"""
+        _adb(["adb", "-s", device_id, "shell", "input", "keyevent", "123"])
+        if times > 0:
+            _adb(["adb", "-s", device_id, "shell", "input", "keyevent", *["67"] * times])
+
+    def open_url(self, device_id, url):
+        """用系统打开一个链接，用来进抖音搜索。"""
+        _adb([
+            "adb", "-s", device_id, "shell", "am", "start",
+            "-a", "android.intent.action.VIEW", "-d", url,
+        ])
+
+    def input_unicode(self, device_id, text):
+        """输入中文。先写入手机剪贴板再粘贴，不行再交给输入法。"""
+        import shlex
+
+        quoted = shlex.quote(text or "")
+        for command in (
+            f"cmd clipboard set-text {quoted}",
+            f"cmd clipboard set {quoted}",
+        ):
+            result = _run(
+                ["adb", "-s", device_id, "shell", command],
+                capture=True,
+                text=True,
+            )
+            output = f"{result.stdout or ''}{result.stderr or ''}"
+            if result.returncode == 0 and "Error" not in output and "Exception" not in output and "Unknown" not in output:
+                _adb(["adb", "-s", device_id, "shell", "input", "keyevent", "279"])
+                return True
+        result = _run(
+            ["adb", "-s", device_id, "shell", "am", "broadcast", "-a", "ADB_INPUT_TEXT", "--es", "msg", text],
+            capture=True,
+            text=True,
+        )
+        output = f"{result.stdout or ''}{result.stderr or ''}"
+        if "result=" in output:
+            return True
+        if text and text.isascii():
+            self.input_text(device_id, text)
+            return True
+        print(f"无法把「{text}」输入到手机")
+        return False
+
     def get_douyin_package_name(self, device_id):
         """获取抖音app的包名"""
         try:
@@ -444,45 +537,34 @@ class DeviceController:
         except Exception as e:
             print(f"关闭应用时出错: {e}")
 
-    def load_config(self, config_path=None, key="contains_want"):
-        """从配置文件中加载数据。相对路径按项目根目录解析。"""
-        config_path = resolve_config(config_path)
+    def load_config(self, key="contains_want"):
+        """从应用数据目录的 settings.json 读取一项。"""
+        from douyin_guaji.paths import load_settings
+
+        settings = load_settings()
         default = {} if key == "device_offsets" else []
-        if not config_path.is_file():
-            print(f"配置文件不存在：{config_path}")
-            return default
-        with open(config_path, "r", encoding="utf-8") as file:
-            config = json.load(file)
-        value = config.get(key, default)
+        value = settings.get(key, default)
         return default if value is None else value
 
-    def update_config_with_offsets(self, config_path=None, device_offsets=None):
-        """
-        更新设备偏移值到配置文件
-        仅新增未写入过的设备偏移值，不覆盖已存在的记录。
-        """
-        config_path = resolve_config(config_path)
-        if device_offsets is None:
-            device_offsets = {}
+    def update_config_with_offsets(self, device_offsets=None):
+        """把新设备的偏移值记到软件设置里，不覆盖已有记录。"""
+        from douyin_guaji.paths import load_settings, save_settings
 
-        if config_path.is_file():
-            with open(config_path, 'r', encoding='utf-8') as file:
-                try:
-                    config = json.load(file)
-                except Exception:
-                    config = {}
-        else:
-            config = {}
-
-        existing_map = config.get('device_offsets', {})
-        # 仅合并未存在的条目
-        new_entries = {device_id: offset for device_id, offset in device_offsets.items() if device_id not in existing_map}
+        if not device_offsets:
+            return False
+        settings = load_settings()
+        existing_map = settings.get("device_offsets") or {}
+        if not isinstance(existing_map, dict):
+            existing_map = {}
+        new_entries = {
+            device_id: offset
+            for device_id, offset in device_offsets.items()
+            if device_id not in existing_map
+        }
         if not new_entries:
             return False
-
         existing_map.update(new_entries)
-        config['device_offsets'] = existing_map
-        with open(config_path, 'w', encoding='utf-8') as f:
-            json.dump(config, f, indent=4, ensure_ascii=False)
+        settings["device_offsets"] = existing_map
+        save_settings(settings)
         return True
 

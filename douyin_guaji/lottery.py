@@ -1,4 +1,4 @@
-"""福袋抽奖。当前逻辑版本 V4.5。
+"""福袋抽奖。当前逻辑版本 V4.6。
 
 不要直接运行本文件。入口是项目根目录的 main.py。
 """
@@ -9,6 +9,34 @@ from PIL import Image
 
 from douyin_guaji.device import DeviceController
 from douyin_guaji.paths import PIC_DIR, PIC_SAVE_DIR, SCREENSHOT_PATH, setup_run_log
+
+_SEARCH_HISTORY_SKIP = {
+    "历史记录", "展开", "常搜", "猜你想搜", "换一换", "搜索", "抖音热榜",
+    "团购榜", "品牌榜", "语音搜索", "综合", "店铺", "直播", "商品", "视频",
+}
+
+
+def names_match(left, right):
+    """两个直播间名字是否指同一个。完全相同，或至少两个字互相包含。"""
+    left_text = re.sub(r"\s+", "", left or "")
+    right_text = re.sub(r"\s+", "", right or "")
+    if not left_text or not right_text:
+        return False
+    if left_text == right_text:
+        return True
+    if len(left_text) < 2 or len(right_text) < 2:
+        return False
+    return left_text in right_text or right_text in left_text
+
+
+def pending_follow_names(names, skipped):
+    """还没在本轮排除掉的关注直播间，保持原来的顺序。"""
+    pending = []
+    for name in names:
+        if any(names_match(name, item) for item in skipped):
+            continue
+        pending.append(name)
+    return pending
 
 
 class FudaiLottery:
@@ -23,11 +51,54 @@ class FudaiLottery:
         self.last_find_fudai_time = 0.0
         self.last_refresh_zhibo_list_time = 0.0
         self.operation = DeviceController()
-        self.video_comments = self.operation.load_config("config.json", "video_comment")
-        self.device_offsets = self.operation.load_config("config.json", "device_offsets")
+        self._reload_prize_filters()
+        self.device_offsets = self.operation.load_config("device_offsets") or {}
         self.current_page_type = 1
         self.page_name = {1: "直播间页", 2: "关注的正在直播列表页", 3: "个人中心关注页", 4: "订单支付完成页",
                           5: "首页-个人中心", 6: "首页-内容推荐", 7: "下单页"}
+        # 本次挂机已点过的搜索历史词，重启后清空
+        self._used_search_history = set()
+        self._search_round_failures = 0
+        # 关注名单里当前这场；空表示还没由名单进入
+        self._current_watch_name = None
+        # 本轮已经停播或两分钟没福袋、先不再进的名字
+        self._skip_names = set()
+        # 当前是搜索进来的直播，结束后要先回到关注名单
+        self._search_room_active = False
+
+    @staticmethod
+    def _clean_keywords(words):
+        """去掉空行和占位提示。"""
+        cleaned = []
+        for word in words or []:
+            text = str(word).strip()
+            if not text or "写这里" in text:
+                continue
+            cleaned.append(text)
+        return cleaned
+
+    def _reload_prize_filters(self):
+        """刷新刷视频评论。福袋本身不再按关键词筛选。"""
+        comments = self.operation.load_config("video_comment") or []
+        self.video_comments = self._clean_keywords(comments)
+
+    def followed_room_names(self):
+        """设置里的关注直播间，按添加顺序。"""
+        raw = self.operation.load_config("followed_lives") or []
+        if not isinstance(raw, list):
+            return []
+        return self._clean_keywords(raw)
+
+    def _matched_follow_name(self, text):
+        for name in self.followed_room_names():
+            if names_match(name, text):
+                return name
+        return None
+
+    def _reset_room_wait(self, stats):
+        stats["wait_times"] = 0
+        stats["swipe_times"] = 0
+        self.last_find_fudai_time = time.time()
 
 
     def deal_robot_pic_change_color(self):
@@ -154,6 +225,17 @@ class FudaiLottery:
                 return y * 2400 // self.resolution_ratio_y
             y += 1
         return None
+
+    def fudai_sheet_is_open(self):
+        """整宽深紫的福袋详情。商品页上的粉色「去抢购」不是福袋。"""
+        try:
+            with Image.open(SCREENSHOT_PATH) as source:
+                img = source.convert('RGBA')
+                pix = img.load()
+                width, height = img.size
+                return self._find_dark_sheet_top(pix, width, height) is not None
+        except OSError:
+            return False
 
     def find_fudai_detail_top_y(self, allow_dark=True):
         """找到福袋详情顶部y轴的值"""
@@ -332,8 +414,12 @@ class FudaiLottery:
                     count += 1
         return count
 
-    def _fudai_white_mark_count(self, pix, width, height, minx, miny, maxx, maxy):
-        """统计福袋外接框里的白色标记像素，用来确认新版红福袋"""
+    def _is_fudai_gold_mark(self, pixel):
+        """旧版紫福袋上的黄色「福」字。"""
+        red, green, blue = pixel[:3]
+        return red > 190 and green > 140 and blue < 160 and red > blue + 40 and green > blue
+
+    def _count_marked_pixels(self, pix, width, height, minx, miny, maxx, maxy, pixel_test):
         count = 0
         x0 = max(0, minx)
         x1 = min(width, maxx + 1)
@@ -341,19 +427,32 @@ class FudaiLottery:
         y1 = min(height, maxy + 1)
         for y in range(y0, y1):
             for x in range(x0, x1):
-                if self._is_fudai_white_mark(pix[x, y]):
+                if pixel_test(pix[x, y]):
                     count += 1
         return count
 
-    def _fudai_component(self, pix, width, height, x_pos, y_pos, gap, pixel_test=None):
+    def _fudai_white_mark_count(self, pix, width, height, minx, miny, maxx, maxy):
+        """统计福袋外接框里的白色标记像素，用来确认福袋图标"""
+        return self._count_marked_pixels(
+            pix, width, height, minx, miny, maxx, maxy, self._is_fudai_white_mark)
+
+    def _fudai_gold_mark_count(self, pix, width, height, minx, miny, maxx, maxy):
+        """统计福袋外接框里的黄色「福」字像素"""
+        return self._count_marked_pixels(
+            pix, width, height, minx, miny, maxx, maxy, self._is_fudai_gold_mark)
+
+    def _fudai_component(self, pix, width, height, x_pos, y_pos, gap, pixel_test=None, consumed=None):
         """从命中点扩出整颗福袋。飘带会把口袋拆成两块，gap 用来跨过这条缝。
         太大是舞台色块，返回 'too_big'；太小返回 None。
         新版红福袋还会校验框内白圈/白飘带。
+        consumed 记下已经扩过的颜色点，避免同一块红底被重复扩散。
         """
         pixel_test = pixel_test or self._is_fudai_icon_pixel
         limit = 110
         seen = set()
-        stack = [(x_pos, y_pos)]
+        start = (x_pos, y_pos)
+        stack = [start]
+        queued = {start}
         minx = maxx = x_pos
         miny = maxy = y_pos
         count = 0
@@ -370,6 +469,8 @@ class FudaiLottery:
             pixel = pix[x, y]
             if not pixel_test(pixel):
                 continue
+            if consumed is not None:
+                consumed.add((x, y))
             count += 1
             if self._is_fudai_red_pixel(pixel):
                 red_hits += 1
@@ -382,27 +483,36 @@ class FudaiLottery:
             if y > maxy:
                 maxy = y
             for dy in range(-gap, gap + 1):
+                ny = y + dy
                 for dx in range(-gap, gap + 1):
-                    if dx or dy:
-                        stack.append((x + dx, y + dy))
+                    if not dx and not dy:
+                        continue
+                    nxt = (x + dx, ny)
+                    if nxt in queued:
+                        continue
+                    queued.add(nxt)
+                    stack.append(nxt)
         box_w = maxx - minx
         box_h = maxy - miny
         if box_w > 150 or box_h > 140 or count > 4000:
             return 'too_big'
         if count < 80 or box_w < 36 or box_h < 28:
             return None
-        # 新版红福袋必须带白圈「福」或白飘带，避免把橙色券/红光误判进来
+        white = self._fudai_white_mark_count(pix, width, height, minx, miny, maxx, maxy)
+        # 红福袋要有白圈「福」或白飘带。紫福袋要有浅色福字或高光，商品上的紫块对不上。
         if red_hits >= max(40, count // 3):
-            white = self._fudai_white_mark_count(pix, width, height, minx, miny, maxx, maxy)
             if white < 25:
                 return None
+        elif white < 30 and self._fudai_gold_mark_count(pix, width, height, minx, miny, maxx, maxy) < 20:
+            return None
         return (minx + maxx) // 2, (miny + maxy) // 2
 
-    def _fudai_icon_center(self, pix, width, height, x_pos, y_pos, pixel_test=None):
+    def _fudai_icon_center(self, pix, width, height, x_pos, y_pos, pixel_test=None, consumed=None):
         """福袋高光经常落在口袋右侧。取整颗图标的中心，避免再往右偏。"""
         for gap in (5, 8):
             center = self._fudai_component(
-                pix, width, height, x_pos, y_pos, gap, pixel_test=pixel_test)
+                pix, width, height, x_pos, y_pos, gap,
+                pixel_test=pixel_test, consumed=consumed)
             if center == 'too_big':
                 return None
             if center:
@@ -445,10 +555,12 @@ class FudaiLottery:
                 if self.y_pianyi:
                     y_shifts.extend([self.y_pianyi, -self.y_pianyi])
                 width, height = pic_new.size
+                print("正在扫描福袋图标")
                 style_tests = (
                     ('红福袋', self._is_fudai_red_pixel),
                     ('紫福袋', self._is_fudai_purple_pixel),
                 )
+                consumed = set()
                 for base in [0, 126, 126 * 2, 126 * 3]:
                     for y_shift in y_shifts:
                         for dy in range(-80, 141, 2):
@@ -458,6 +570,8 @@ class FudaiLottery:
                             for x in range(20 + base, 110 + base):
                                 x_pos = x * self.resolution_ratio_x // 1080
                                 if x_pos < 0 or x_pos >= width:
+                                    continue
+                                if (x_pos, y_pos) in consumed:
                                     continue
                                 pixel_color = pix[x_pos, y_pos]
                                 for style_name, pixel_test in style_tests:
@@ -469,7 +583,7 @@ class FudaiLottery:
                                         continue
                                     center = self._fudai_icon_center(
                                         pix, width, height, x_pos, y_pos,
-                                        pixel_test=pixel_test)
+                                        pixel_test=pixel_test, consumed=consumed)
                                     if not center:
                                         continue
                                     pixel_cx, pixel_cy = center
@@ -484,7 +598,7 @@ class FudaiLottery:
                                     if self.device_id not in self.device_offsets:
                                         self.device_offsets[self.device_id] = self.y_pianyi
                                         self.operation.update_config_with_offsets(
-                                            "config.json", {self.device_id: self.y_pianyi})
+                                            {self.device_id: self.y_pianyi})
                                     return design_x
             except Exception as e:
                 print(e)
@@ -526,18 +640,23 @@ class FudaiLottery:
                 if self.check_have_comment():
                     self.click(320, 2180)
                     self.operation.delay(2)
-                    comment = random.choice(self.video_comments)
-                    print(f"输入评论内容：{comment}")
-                    self.operation.input_text(self.device_id, comment)
-                    self.operation.click_back(self.device_id)
-                    self.operation.delay(2)
-                    self.operation.get_screenshot(self.device_id)
-                    if self.check_can_send_comment():
-                        self.click(940, 2180)
-                        print("点击发送评论")
-                        self.operation.delay(2)
+                    if not self.video_comments:
+                        print("未配置刷视频评论，跳过输入")
+                        self.operation.click_back(self.device_id)
+                        self.operation.delay(1)
+                    else:
+                        comment = random.choice(self.video_comments)
+                        print(f"输入评论内容：{comment}")
+                        self.operation.input_text(self.device_id, comment)
                         self.operation.click_back(self.device_id)
                         self.operation.delay(2)
+                        self.operation.get_screenshot(self.device_id)
+                        if self.check_can_send_comment():
+                            self.click(940, 2180)
+                            print("点击发送评论")
+                            self.operation.delay(2)
+                            self.operation.click_back(self.device_id)
+                            self.operation.delay(2)
             self.swipe(760, 1600, 760, 800, 200)
             print("上划切换视频")
             self.operation.random_delay(10, 30)
@@ -796,7 +915,7 @@ class FudaiLottery:
     def check_zhibo_is_closed(self):
         """检查当前直播间是否关闭"""
         self.cut_pic(350, 100, 740, 300, '', 'zhibo_status')
-        zhibo_list_title = self.operation.analyse_pic_word('zhibo_status')
+        zhibo_list_title = self.operation.analyse_pic_word('zhibo_status') or ''
         if "已结束" in zhibo_list_title:
             print("当前直播间已关闭")
             return True
@@ -806,10 +925,389 @@ class FudaiLottery:
     def check_zhibo_is_closed_guess_whatyoulike(self):
         """检查当前直播间是否关闭-判断猜你喜欢的位置"""
         self.cut_pic(440, 1570, 640, 1640, '', 'zhibo_status')
-        zhibo_list_title = self.operation.analyse_pic_word('zhibo_status', 1)
+        zhibo_list_title = self.operation.analyse_pic_word('zhibo_status', 1) or ''
         if "猜你喜欢" in zhibo_list_title:
             print("当前直播间已关闭")
             return True
+        return False
+
+    def live_room_ended(self, refresh=True):
+        """直播已结束页：标题「已结束」或底部「猜你喜欢」。不在结束页时不刷屏。"""
+        if refresh:
+            self.operation.get_screenshot(self.device_id)
+        self.cut_pic(350, 100, 740, 300, '', 'zhibo_status')
+        title = self.operation.analyse_pic_word('zhibo_status') or ''
+        if "已结束" in title:
+            print("当前直播间已关闭")
+            return True
+        self.cut_pic(440, 1570, 640, 1640, '', 'zhibo_status')
+        title = self.operation.analyse_pic_word('zhibo_status', 1) or ''
+        if "猜你喜欢" in title:
+            print("当前直播间已关闭")
+            return True
+        return False
+
+    def is_in_live_room(self, refresh=True):
+        """是否在直播间。看底部「说点什么」，结束页不算。"""
+        if refresh:
+            self.operation.get_screenshot(self.device_id)
+        if self.live_room_ended(refresh=False):
+            return False
+        y0 = 2140 + self.y_pianyi
+        self.cut_pic(40, y0, 320, y0 + 90, '', 'live_say_something')
+        text = self.operation.analyse_pic_word('live_say_something', 0) or ''
+        if "说点" in text:
+            return True
+        # 偏移未校准时再扫附近几档
+        for offset in (0, 16, -16, 32, -32, 48, -48):
+            if offset == self.y_pianyi:
+                continue
+            self.cut_pic(40, 2140 + offset, 320, 2230 + offset, '', 'live_say_something')
+            text = self.operation.analyse_pic_word('live_say_something', 0) or ''
+            if "说点" in text:
+                self.y_pianyi = offset
+                return True
+        return False
+
+    def is_on_search_page(self, refresh=True):
+        """搜索输入页：有「历史记录」或「猜你想搜」。"""
+        if refresh:
+            self.operation.get_screenshot(self.device_id)
+        found = self.operation.find_matching_keywords(
+            ["历史记录", "猜你想搜"],
+            x0=0,
+            y0=self.resolution_ratio_y * 0.1,
+            x1=self.resolution_ratio_x,
+            y1=self.resolution_ratio_y * 0.55,
+        )
+        return bool(found)
+
+    def is_on_search_result_page(self, refresh=True):
+        """搜索结果页：有综合/直播页签，且没有完整历史列表。"""
+        if refresh:
+            self.operation.get_screenshot(self.device_id)
+        if self.is_on_search_page(refresh=False):
+            return False
+        tabs = self.operation.find_matching_keywords(
+            ["综合", "直播", "商品", "视频", "店铺"],
+            x0=0,
+            y0=self.resolution_ratio_y * 0.1,
+            x1=self.resolution_ratio_x,
+            y1=self.resolution_ratio_y * 0.28,
+        )
+        return "综合" in tabs or ("直播" in tabs and "商品" in tabs)
+
+    def _design_to_pixel(self, x, y):
+        return (
+            x * self.resolution_ratio_x // 1080,
+            y * self.resolution_ratio_y // 2400,
+        )
+
+    def _pixel_region(self, x0, y0, x1, y1):
+        """设计分辨率区域转实际像素。"""
+        return (
+            x0 * self.resolution_ratio_x // 1080,
+            y0 * self.resolution_ratio_y // 2400,
+            x1 * self.resolution_ratio_x // 1080,
+            y1 * self.resolution_ratio_y // 2400,
+        )
+
+    def leave_ended_live_room(self):
+        """从直播结束页退回，最多点几次返回。"""
+        for _ in range(5):
+            self.operation.get_screenshot(self.device_id)
+            if not self.live_room_ended(refresh=False) and not self.is_in_live_room(refresh=False):
+                return True
+            self.operation.click_back(self.device_id)
+            print("退出已结束的直播间")
+            self.operation.delay(1.5)
+        return False
+
+    def open_search_from_anywhere(self):
+        """打开带历史记录的搜索页。"""
+        for attempt in range(8):
+            self.operation.get_screenshot(self.device_id)
+            if self.is_on_search_page(refresh=False):
+                print("已在搜索历史页")
+                return True
+            if self.is_on_search_result_page(refresh=False):
+                # 点顶部搜索框回到输入/历史
+                self.click(300, 200)
+                print("从搜索结果回到搜索框")
+                self.operation.delay(1.5)
+                continue
+            if self.live_room_ended(refresh=False) or self.is_in_live_room(refresh=False):
+                self.operation.click_back(self.device_id)
+                self.operation.delay(1.5)
+                continue
+            if self.check_in_homepage():
+                self.click(980, 160)
+                print("首页点击搜索入口")
+                self.operation.delay(2)
+                continue
+            # 其它页面：先回退，偶发直接点顶部搜索位
+            if attempt >= 3:
+                self.click(980, 160)
+                print("尝试点击顶部搜索入口")
+                self.operation.delay(2)
+            else:
+                self.operation.click_back(self.device_id)
+                self.operation.delay(1.2)
+        print("未能打开搜索页")
+        return False
+
+    def list_search_history(self, refresh=True):
+        """识别搜索历史关键词，返回 [(词, 像素x, 像素y), ...]。"""
+        if refresh:
+            self.operation.get_screenshot(self.device_id)
+        x0, y0, x1, y1 = self._pixel_region(20, 280, 1060, 780)
+        texts = self.operation.list_ocr_texts(x0, y0, x1, y1)
+        history = []
+        seen = set()
+        in_history = False
+        for text, cx, cy in texts:
+            compact = re.sub(r'\s+', '', text or '')
+            if not compact:
+                continue
+            if "历史记录" in compact:
+                in_history = True
+                continue
+            if "猜你想搜" in compact:
+                break
+            if not in_history:
+                continue
+            if compact in _SEARCH_HISTORY_SKIP or len(compact) < 2:
+                continue
+            if compact in seen:
+                continue
+            seen.add(compact)
+            history.append((compact, cx, cy))
+        # 未扫到「历史记录」标题时，退化为整块区域去噪
+        if not history:
+            for text, cx, cy in texts:
+                compact = re.sub(r'\s+', '', text or '')
+                if not compact or compact in _SEARCH_HISTORY_SKIP or len(compact) < 2:
+                    continue
+                if compact in seen:
+                    continue
+                seen.add(compact)
+                history.append((compact, cx, cy))
+        print(f"搜索历史：{'、'.join(item[0] for item in history) or '无'}")
+        return history
+
+    def pick_unused_history(self, history, used):
+        """取第一个本次未用过的历史词。"""
+        for word, cx, cy in history:
+            if word not in used:
+                return word, cx, cy
+        return None
+
+    def tap_history_keyword(self, word, cx, cy):
+        """点击搜索历史词，发起搜索。"""
+        print(f"点击搜索历史：{word}")
+        self.operation.click(self.device_id, cx, cy)
+        self._used_search_history.add(word)
+        self.operation.delay(2.5)
+        return True
+
+    def enter_live_from_search_results(self, refresh=True):
+        """在综合搜索结果里找「直播中」并点击进入。"""
+        if refresh:
+            self.operation.get_screenshot(self.device_id)
+        if self.is_in_live_room(refresh=False):
+            return True
+        found = self.operation.find_text_center(
+            ["直播中"],
+            x0=0,
+            y0=self.resolution_ratio_y * 0.25,
+            x1=self.resolution_ratio_x * 0.55,
+            y1=self.resolution_ratio_y * 0.92,
+            prefer='top',
+        )
+        if not found:
+            print("搜索结果没有「直播中」")
+            return False
+        text, cx, cy = found
+        print(f"点击{text}进入直播")
+        self.operation.click(self.device_id, cx, cy)
+        self.operation.delay(3)
+        self.operation.get_screenshot(self.device_id)
+        if self.is_in_live_room(refresh=False):
+            print("已进入直播间")
+            self._search_round_failures = 0
+            return True
+        # 有的卡片要点头像区域，略偏左再试一次
+        self.operation.click(self.device_id, max(40, cx - 80), cy)
+        self.operation.delay(3)
+        if self.is_in_live_room(refresh=True):
+            print("已进入直播间")
+            self._search_round_failures = 0
+            return True
+        print("点击「直播中」后未进入直播间")
+        return False
+
+    def read_anchor_name(self):
+        """读直播间左上角的名字，用来对上关注名单。"""
+        self.cut_pic(120, 90, 820, 230, "", "anchor_name")
+        text = re.sub(r"\s+", "", self.operation.analyse_pic_word("anchor_name") or "")
+        print(f"当前直播间名称：{text or '未识别'}")
+        return text
+
+    def leave_live_room(self):
+        """关掉福袋弹层并退出当前直播间。"""
+        for _ in range(5):
+            self.operation.get_screenshot(self.device_id)
+            if self._sheet_top_design():
+                self._dismiss_sheets_blocking_swipe()
+                self.operation.get_screenshot(self.device_id)
+            ended = self.live_room_ended(refresh=False)
+            inside = self.is_in_live_room(refresh=False)
+            if not ended and not inside:
+                return True
+            self.operation.click_back(self.device_id)
+            print("退出当前直播间")
+            self.operation.delay(1.2)
+        return False
+
+    def _search_scheme(self):
+        package = self.operation.get_douyin_package_name(self.device_id) or ""
+        if "lite" in package:
+            return "snssdk2329"
+        return "snssdk1128"
+
+    def _open_named_search(self, name):
+        """用搜索打开这个名字的结果页。"""
+        import urllib.parse
+
+        keyword = urllib.parse.quote(name)
+        url = f"{self._search_scheme()}://search?keyword={keyword}"
+        self.operation.open_url(self.device_id, url)
+        self.operation.delay(3)
+        self.operation.get_screenshot(self.device_id)
+        if self.is_on_search_result_page(refresh=False) or self.is_in_live_room(refresh=False):
+            return True
+        if not self.open_search_from_anywhere():
+            return False
+        self.click(400, 160)
+        self.operation.delay(0.4)
+        self.operation.clear_focused_text(self.device_id)
+        self.operation.delay(0.2)
+        if not self.operation.input_unicode(self.device_id, name):
+            return False
+        self.operation.delay(0.3)
+        self.operation.click_confirm(self.device_id)
+        self.operation.delay(2.5)
+        self.operation.get_screenshot(self.device_id)
+        return True
+
+    def enter_named_live(self, name):
+        """搜索这个直播间，在播就进去。"""
+        print(f"查看关注直播间是否在播：{name}")
+        if not self._open_named_search(name):
+            print(f"没有打开 {name} 的搜索结果")
+            return False
+        if self.enter_live_from_search_results(refresh=False):
+            print(f"已进入关注直播间：{name}")
+            return True
+        print(f"{name} 当前没有直播")
+        self.operation.click_back(self.device_id)
+        self.operation.delay(1.2)
+        return False
+
+    def _enter_followed_names(self, names, stats):
+        for name in names:
+            if self.enter_named_live(name):
+                self._current_watch_name = name
+                self._search_room_active = False
+                self._reset_room_wait(stats)
+                return True
+        return False
+
+    def rotate_followed_then_search(self, stats, reason):
+        """当前这场不能再看：先按名单换下一家，都没有再搜索；搜索的也不行就回到名单。"""
+        names = self.followed_room_names()
+        print(reason)
+        if self._search_room_active:
+            print("搜索中的直播停播或没有福袋，回到关注直播间")
+            self._skip_names.clear()
+            self._search_room_active = False
+            self._current_watch_name = None
+            self.leave_live_room()
+            if self._enter_followed_names(names, stats):
+                return True
+            print("关注直播间都没有在播，继续搜索")
+            self._search_room_active = True
+            return self.search_next_live()
+
+        if self._current_watch_name:
+            self._skip_names.add(self._current_watch_name)
+        elif self.is_in_live_room(refresh=False) or self.live_room_ended(refresh=False):
+            matched = self._matched_follow_name(self.read_anchor_name())
+            if matched:
+                self._skip_names.add(matched)
+        self._current_watch_name = None
+        self.leave_live_room()
+        pending = pending_follow_names(names, self._skip_names)
+        if pending:
+            print(f"依次查看关注直播间：{'、'.join(pending)}")
+        if self._enter_followed_names(pending, stats):
+            return True
+        print("关注直播间都没有在播，去搜索")
+        self._search_room_active = True
+        return self.search_next_live()
+
+    def search_next_live(self):
+        """用未用过的搜索历史找有直播的房间并进入。成功返回 True。"""
+        used = self._used_search_history
+        if not self.open_search_from_anywhere():
+            return False
+
+        for round_idx in range(2):
+            history = self.list_search_history(refresh=True)
+            if not history:
+                print("没有可用的搜索历史")
+                self._search_round_failures += 1
+                return False
+
+            unused = [item for item in history if item[0] not in used]
+            if not unused:
+                if round_idx == 0:
+                    print("本轮历史词已用完，等待后重新扫一轮")
+                    used.clear()
+                    self.operation.delay(8)
+                    continue
+                print("搜索历史两轮都没有可用直播")
+                self._search_round_failures += 1
+                return False
+
+            for word, cx, cy in unused:
+                if not self.is_on_search_page(refresh=True):
+                    if not self.open_search_from_anywhere():
+                        return False
+                    # 重新定位该词坐标
+                    history = self.list_search_history(refresh=False)
+                    match = next((item for item in history if item[0] == word), None)
+                    if not match:
+                        continue
+                    word, cx, cy = match
+                self.tap_history_keyword(word, cx, cy)
+                self.operation.get_screenshot(self.device_id)
+                if self.enter_live_from_search_results(refresh=False):
+                    return True
+                # 无直播：回搜索页换下一个
+                self.operation.click_back(self.device_id)
+                self.operation.delay(1.5)
+                if self.is_on_search_result_page(refresh=True):
+                    self.operation.click_back(self.device_id)
+                    self.operation.delay(1.2)
+                if not self.is_on_search_page(refresh=True):
+                    self.open_search_from_anywhere()
+
+            print("本轮历史词都没有直播，稍后再试")
+            used.clear()
+            self.operation.delay(8)
+
+        self._search_round_failures += 1
         return False
 
     def back_to_zhibo_list(self):
@@ -935,11 +1433,24 @@ class FudaiLottery:
         text = text or ''
         if any(keyword in text for keyword in (
             "后开奖", "参与任务", "参考价", "一键发表", "无门槛", "开心收下",
-            "已达成", "未达成", "福袋", "抽奖资格",
+            "已达成", "未达成", "福袋奖品", "超级福袋", "抽奖资格",
         )):
             return False
         return any(keyword in text for keyword in (
             "说点什么", "加入了直播间", "关注了主播", "来了说", "点赞了",
+        ))
+
+    def looks_like_shopping(self, text):
+        """商品卡、粉丝团弹层。弹幕里出现「福袋」两个字不算福袋详情。"""
+        text = text or ''
+        if any(keyword in text for keyword in (
+            "后开奖", "参与任务", "参考价", "超级福袋", "福袋奖品",
+            "一键发表", "等待开奖", "抽奖资格", "请勿离开",
+        )):
+            return False
+        return any(keyword in text for keyword in (
+            "去抢购", "已售", "立即购买", "加入购物车", "领消费券",
+            "购物粉丝团", "粉丝团成员",
         ))
 
     def participation_state(self, text):
@@ -1180,10 +1691,19 @@ class FudaiLottery:
             if panel and (not content or self.looks_like_live_room(content)):
                 content = panel
         time_text = clock or time_text
+        if self.looks_like_shopping(f"{content}{time_text}"):
+            print("识别到的是商品或粉丝团页面，不是福袋详情")
+            return '', ''
         self._fudai_content_text = content
         print(f"福袋内容：{content}")
         print(f"倒计时时间：{time_text}")
         return content, time_text
+
+    def check_contain(self, contains='', current_hour=None):
+        """只要是福袋就参与。True=跳过，False=可参与。"""
+        self._reload_prize_filters()
+        print("只要是福袋就参与")
+        return False
 
     def read_open_fudai_panel(self):
         """分三段识别福袋详情。整图一次识别时，小字状态容易被缩掉"""
@@ -1570,30 +2090,46 @@ class FudaiLottery:
             }
 
         def handle_no_fudai_time():
-            """处理长时间无福袋的情况"""
+            """处理长时间无福袋的情况：有关注名单就按名单换，否则搜索历史。"""
             if self.check_no_fudai_time() > 1800:  # 如果30分钟都没有福袋
                 self.operation.save_reward_pic(self.device_id)
-                self.back_to_zhibo_list()
-                self.into_zhibo_from_list()
+                if self.followed_room_names():
+                    self.rotate_followed_then_search(stats, "长时间无福袋，按关注名单换房")
+                else:
+                    print("长时间无福袋，搜索历史寻找新直播")
+                    self.operation.click_back(self.device_id)
+                    self.operation.delay(1.5)
+                    self.search_next_live()
                 return True
             return False
 
         def handle_fudai_click(x, stats):
-            """处理福袋点击。详情已经打开时再点图标会把面板关掉，直接去参与"""
+            """处理福袋点击。详情已经打开时再点图标会把面板关掉。
+            商品页的粉色「去抢购」不是福袋详情。
+            """
             if x:
                 stats['wait_times'] = 0
-                if self.find_pink_comment_button():
-                    print("福袋详情已打开，直接点击参与")
+                if self.fudai_sheet_is_open():
+                    print("福袋详情已打开，直接查看")
                     return True
                 self._click_fudai_icon(x)
                 print("点击打开福袋详情")
-                for _ in range(6):
+                opened = False
+                for _ in range(8):
                     self.operation.delay(0.8)
                     self.operation.get_screenshot(self.device_id)
-                    if self.find_pink_comment_button():
+                    if self.fudai_sheet_is_open():
                         print("福袋详情已打开")
+                        opened = True
                         break
-                return True
+                if opened:
+                    return True
+                print("点击后没有出现福袋详情")
+                if self._white_sheet_top() is not None:
+                    self._dismiss_sheets_blocking_swipe()
+                else:
+                    self.operation.delay(2)
+                return False
             return False
 
         def handle_switch_live_room(stats):
@@ -1602,57 +2138,83 @@ class FudaiLottery:
                 self.switch_live_room("上划切换直播间")
                 stats['swipe_times'] += 1
             else:
-                print("已切换10个直播间，退出返回直播列表")
+                print("已切换10个直播间，改为搜索历史进房")
                 self.operation.click_back(self.device_id)
-                self.operation.delay(3)
-                if self.check_in_follow_list():
-                    self.click(390, 560)
-                    print("点击打开直播间列表")
-                self.into_zhibo_from_list()
+                self.operation.delay(2)
+                self.search_next_live()
                 stats['swipe_times'] = 0
             self.operation.delay(5)
             return True
 
         def handle_closed_live_room(stats):
-            """处理直播间关闭的情况"""
-            if self.check_zhibo_is_closed():
-                self.back_to_zhibo_list()
-                self.into_zhibo_from_list()
+            """直播结束：有关注名单就按名单换，否则搜索历史进房。"""
+            if self.live_room_ended(refresh=True):
+                if self.followed_room_names():
+                    entered = self.rotate_followed_then_search(stats, "当前直播已结束，按关注名单换房")
+                else:
+                    print("检测到直播已结束，开始搜索进房")
+                    self.leave_ended_live_room()
+                    entered = self.search_next_live()
                 stats['swipe_times'] = 0
-                self.operation.delay(5)
+                stats['wait_times'] = 0
+                if not entered:
+                    print("暂时没有可进的直播间，稍后重试")
+                    self.operation.delay(15)
                 return True
             return False
 
         def handle_live_room_list(stats):
-            """处理直播间列表的情况"""
+            """仍在关注直播列表时，改走搜索进房"""
             if self.check_in_zhibo_list():
-                self.into_zhibo_from_list()
+                print("当前在直播列表，改用搜索历史进房")
+                self.search_next_live()
                 stats['swipe_times'] = 0
                 return True
             return False
 
         def handle_wait_time(stats):
-            """处理等待时间的情况"""
-            if stats['wait_times'] >= 4:
-                if stats['swipe_times'] < 10:
+            """没有福袋时换房。有关注名单则满 2 分钟就换；否则仍按原来的上滑/搜索。"""
+            lives = self.followed_room_names()
+            limit = 2 if lives else 4
+            if stats['wait_times'] >= limit:
+                if lives:
+                    self.rotate_followed_then_search(stats, "当前直播间2分钟没有福袋，按关注名单换房")
+                elif stats['swipe_times'] < 10:
                     self.switch_live_room("直播间等待2分钟无福袋，上划切换直播间")
                     stats['swipe_times'] += 1
                 else:
-                    print("直播间等待2分钟无福袋，退出返回直播列表")
-                    self.back_to_zhibo_list()
-                    self.into_zhibo_from_list()
+                    print("直播间等待2分钟无福袋，改为搜索历史进房")
+                    self.operation.click_back(self.device_id)
+                    self.operation.delay(2)
+                    self.search_next_live()
                     stats['swipe_times'] = 0
                 stats['wait_times'] = 0
-                self.operation.delay(5)
+                self.operation.delay(2)
                 return True
             return False
 
         def get_fudai_info():
-            """获取福袋信息"""
+            """获取福袋信息。没有紫色福袋面板时不把商品文案和弹幕当成福袋。"""
             self._panel_text = None
             self.operation.get_screenshot(self.device_id)
+            if not self.fudai_sheet_is_open():
+                print("当前画面不是福袋详情")
+                return '', ''
             y_top = self.find_fudai_detail_top_y()
             return self.get_fudai_contain_and_countdown(y_top)
+
+        def handle_fudai_content(x, stats, fudai_content_text):
+            """福袋都参与，不再因奖品内容换房。"""
+            panel = getattr(self, '_panel_text', None) or ''
+            blob = f"{fudai_content_text or ''}\n{panel}"
+            if not self.check_contain(blob):
+                return False
+            self._click_fudai_icon(x)
+            print("点击小福袋位置，关闭福袋详情")
+            self.operation.delay(1)
+            print("直播间福袋内容不理想")
+            handle_switch_live_room(stats)
+            return True
 
         def handle_countdown(x, stats, time_text):
             """处理倒计时。已参与时先确认状态，不再把详情当成打开失败"""
@@ -1692,6 +2254,11 @@ class FudaiLottery:
                 if attempt == 1:
                     self.operation.delay(2)
                     _, time_text = get_fudai_info()
+            if not self.fudai_sheet_is_open():
+                print("当前不是福袋详情，不点击图标")
+                if self._white_sheet_top() is not None:
+                    self._dismiss_sheets_blocking_swipe()
+                return None
             if self.find_pink_comment_button():
                 print("福袋详情已打开，继续参与评论")
                 stats['fudai_not_open_times'] = 0
@@ -1793,60 +2360,106 @@ class FudaiLottery:
                     return True
             return False
 
-        # 主循环
+        # 主循环：不在直播间则等待；进房后抽福袋；结束后搜索历史进房
         from douyin_guaji.control import checkpoint
 
         stats = initialize()
         while True:
             checkpoint()
-            self.deal_battery_level()
-            x = self.check_have_fudai()
-            if handle_no_fudai_time():
-                continue
-            # 处理福袋点击
-            if handle_fudai_click(x, stats):
-                _, time_text = get_fudai_info()
-            elif needswitch:
-                handle_switch_live_room(stats)
-                continue
-            elif handle_closed_live_room(stats):
-                continue
-            elif handle_live_room_list(stats):
-                continue
-            elif handle_wait_time(stats):
-                continue
-            else:
-                if self.dismiss_member_center():
-                    continue
-                print("直播间暂无福袋，等待60S")
-                self.operation.delay(60)
-                continue
-            # 处理倒计时
-            countdown_result = handle_countdown(x, stats, time_text)
-            if countdown_result is None:
-                continue
-                
-            lastsecond, future_timestamp = countdown_result
-            
-            # 检查倒计时时间
-            if handle_countdown_check(x, stats, lastsecond, needswitch, wait_minutes):
-                continue
-                
-            # 参与抽奖
-            if not self.attend_choujiang():
-                handle_failed_participation(stats)
-                continue
-                
-            # 等待开奖，并关掉参与成功后弹出的会员中心
-            self.wait_for_draw(lastsecond + 5)
-            
-            # 处理开奖结果和后续操作
-            if handle_after_draw(x, stats, needswitch):
-                continue
-            elif handle_closed_live_room(stats):
-                continue
-            elif handle_live_room_list(stats):
-                continue
+            try:
+                self._choujiang_round(
+                    stats, needswitch, wait_minutes,
+                    handle_closed_live_room, handle_live_room_list,
+                    handle_no_fudai_time, handle_fudai_click, get_fudai_info,
+                    handle_fudai_content, handle_switch_live_room, handle_wait_time,
+                    handle_countdown, handle_countdown_check,
+                    handle_failed_participation, handle_after_draw,
+                )
+            except Exception as exc:
+                print(f"本轮出错：{exc}")
+                self.operation.delay(3)
+
+    def _choujiang_round(
+        self, stats, needswitch, wait_minutes,
+        handle_closed_live_room, handle_live_room_list,
+        handle_no_fudai_time, handle_fudai_click, get_fudai_info,
+        handle_fudai_content, handle_switch_live_room, handle_wait_time,
+        handle_countdown, handle_countdown_check,
+        handle_failed_participation, handle_after_draw,
+    ):
+        """跑一轮。直播结束去搜索，不在直播间就等待，异常交给外层。"""
+        self.deal_battery_level()
+
+        # 直播结束 → 搜索历史进房
+        if handle_closed_live_room(stats):
+            return
+
+        # 不在直播间：有关注名单就按名单找；否则仍走搜索或等待
+        if not self.is_in_live_room(refresh=False):
+            if self.followed_room_names():
+                entered = self.rotate_followed_then_search(stats, "未在直播间，按关注名单查找")
+                if not entered:
+                    self.operation.delay(15)
+                return
+            if handle_live_room_list(stats):
+                return
+            if self.is_on_search_page(refresh=False) or self.is_on_search_result_page(refresh=False):
+                print("当前在搜索页，尝试搜索进房")
+                if self.search_next_live():
+                    return
+            print("未在直播间，等待中（不进行福袋操作）")
+            self.operation.delay(20)
+            return
+
+        x = self.check_have_fudai()
+        if handle_no_fudai_time():
+            return
+        # 处理福袋点击。点开后不是福袋详情就结束本轮，不再把商品页当福袋读
+        if handle_fudai_click(x, stats):
+            fudai_content_text, time_text = get_fudai_info()
+        elif x:
+            return
+        elif needswitch:
+            handle_switch_live_room(stats)
+            return
+        elif handle_wait_time(stats):
+            return
+        else:
+            if self.dismiss_member_center():
+                return
+            print("直播间暂无福袋，等待60S")
+            stats['wait_times'] += 1
+            self.operation.delay(60)
+            return
+
+        if handle_fudai_content(x, stats, fudai_content_text):
+            return
+
+        # 处理倒计时
+        countdown_result = handle_countdown(x, stats, time_text)
+        if countdown_result is None:
+            return
+
+        lastsecond, future_timestamp = countdown_result
+
+        # 检查倒计时时间
+        if handle_countdown_check(x, stats, lastsecond, needswitch, wait_minutes):
+            return
+
+        # 参与抽奖
+        if not self.attend_choujiang():
+            handle_failed_participation(stats)
+            return
+
+        # 等待开奖，并关掉参与成功后弹出的会员中心
+        self.wait_for_draw(lastsecond + 5)
+
+        # 处理开奖结果和后续操作
+        if handle_after_draw(x, stats, needswitch):
+            return
+        if handle_closed_live_room(stats):
+            return
+        handle_live_room_list(stats)
 
 
 

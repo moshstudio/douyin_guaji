@@ -9,7 +9,6 @@ adb = Path(os.environ["LOCALAPPDATA"]) / "Android" / "Sdk" / "platform-tools"
 ocr = Path.home() / ".paddleocr" / "whl"
 
 datas = [
-    (str(root / "config.json"), "."),
     (str(root / "assets" / "fudai.ico"), "assets"),
     (str(root / "assets" / "fudai_icon.png"), "assets"),
     (str(adb / "adb.exe"), "adb"),
