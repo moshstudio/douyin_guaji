@@ -7,7 +7,7 @@
       "command": "${workspaceFolder}/.venv/Scripts/python.exe",
       "args": [
         "-u",
-        "${workspaceFolder}/douyin_guaji.py"
+        "${workspaceFolder}/main.py"
       ],
       "options": {
         "cwd": "${workspaceFolder}"

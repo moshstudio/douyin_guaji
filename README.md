@@ -8,12 +8,12 @@
 1.手机打开“手势导航”，开启【屏幕内三键导航】，把3个按键显示出来  
 2.手机连接电脑，开启开发者选项，usb调试打开，电脑上CMD命令提示行中输入adb devices命令能找到设备ID  
 3.手机进入初始化页面，打开抖音->个人中心->关注->直播中->随意进一个直播间（最好有福袋）  
-4.然后执行douyin_guaji.py文件即可  
+4.在项目根目录执行 `python main.py`（入口就是根目录的 main.py）  
 5.要是完全不知道咋弄或者运行后有什么问题，你都可以到B站找到叼哥，会帮你答疑或者私有化部署
 ## 注意
-6.缺少各种python三方库文件的需要自己安装一下，运行下面的命令：  
-pip install pillow paddlepaddle paddleocr numpy  
-从粉丝反馈来看，最新版的paddlepaddle可能会有问题  
+6.缺少各种python三方库文件的需要自己安装一下，在项目根目录运行：  
+pip install -r requirements.txt  
+从粉丝反馈来看，最新版的paddlepaddle可能会有问题，所以依赖版本写在 requirements.txt 里  
 7.会自动识别偏移值，不需要调整任何参数，全自动识别、运行  
   7.1.如果自动找的偏移值不对，支持在config文件中自己填写/修改偏移值  
 8.基本上大部分问题，都能从这篇文章找到答案和建议：https://www.bilibili.com/opus/1104972369516036117  

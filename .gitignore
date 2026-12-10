@@ -12,5 +12,10 @@ __pycache__
 *.pyzwzwz
 *.pyzwzwzw
 *.log
+logs/
 .history
 pic
+build/
+dist/
+*.exe
+assets/fudai_icon_src.jpg
