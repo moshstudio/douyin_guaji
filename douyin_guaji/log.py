@@ -1,6 +1,7 @@
 """把 print 收成同一行格式，控制台按类型上色，日志文件保持纯文本。"""
 import os
 import re
+import sys
 from datetime import datetime
 
 _LEADING_TIME = re.compile(
@@ -110,13 +111,17 @@ def _render(level, message, color):
 
 
 class ConsoleLog:
-    """按行整理输出：控制台带颜色，日志文件不带颜色码。"""
+    """按行整理输出：控制台带颜色，日志文件不带颜色码。
+
+    打包后的 exe 不把调试日志打到界面，仍写入日志文件便于排查。
+    """
 
     def __init__(self, console, log_file):
         self.console = console
         self.log_file = log_file
         self._buffer = ""
         self._color = bool(getattr(console, "isatty", lambda: False)()) and not os.environ.get("NO_COLOR")
+        self._hide_debug = bool(getattr(sys, "frozen", False))
         self.encoding = getattr(console, "encoding", "utf-8")
 
     def write(self, data):
@@ -149,5 +154,7 @@ class ConsoleLog:
         if self.log_file is not None and not self.log_file.closed:
             self.log_file.write(plain + "\n")
             self.log_file.flush()
+        if level == "DEBUG" and self._hide_debug:
+            return
         self.console.write(_render(level, message, color=self._color) + "\n")
         self.console.flush()

@@ -59,7 +59,10 @@ def _command_output(args):
     return result.stdout.decode("utf-8", errors="replace")
 
 
-_OCR_REBUILD_EVERY = 20
+# 已开 FLAGS_allocator_strategy=auto_growth，不必再高频整机重建。
+# 轻量 GC 压 Python 侧；原生内存仍会涨，隔较久再重建一次。
+_OCR_GC_EVERY = 40
+_OCR_REBUILD_EVERY = 200
 
 
 class DeviceController:
@@ -82,8 +85,7 @@ class DeviceController:
         self._ocr_calls = 0
 
     def _release_ocr(self):
-        """销毁识别器，把 Paddle 占住的原生内存还回去。"""
-        print("文字识别连续使用多次，重建并释放内存")
+        """销毁识别器，把 Paddle 占住的原生内存还回去。静默执行，避免刷屏。"""
         engine = self.ocr
         self.ocr = None
         del engine
@@ -95,7 +97,12 @@ class DeviceController:
             return self.ocr.ocr(image, cls=False)
         finally:
             self._ocr_calls += 1
-            if self.ocr is not None and self._ocr_calls >= _OCR_REBUILD_EVERY:
+            if self.ocr is None:
+                return
+            # 先轻量回收；满阈值再重建（重建会重新加载模型，较慢）
+            if self._ocr_calls % _OCR_GC_EVERY == 0:
+                gc.collect()
+            if self._ocr_calls >= _OCR_REBUILD_EVERY:
                 self._release_ocr()
 
     def select_device(self):

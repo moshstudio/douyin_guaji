@@ -274,6 +274,9 @@ class App:
             if f"  {name}  " in line:
                 tag = name
                 break
+        # 打包后界面不显示调试日志
+        if tag == "调试" and getattr(sys, "frozen", False):
+            return
         self.log.configure(state="normal")
         self.log.insert("end", line + "\n", tag)
         row_count = int(self.log.index("end-1c").split(".")[0])
