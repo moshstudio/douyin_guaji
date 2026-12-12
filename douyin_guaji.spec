@@ -23,6 +23,7 @@ hiddenimports = [
     "douyin_guaji.runner",
     "douyin_guaji.lottery",
     "douyin_guaji.device",
+    "douyin_guaji.ocr_worker",
     "douyin_guaji.paths",
     "douyin_guaji.log",
     "douyin_guaji.control",

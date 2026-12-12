@@ -7,11 +7,12 @@ import sys
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
 from PIL import Image
 
 from douyin_guaji import control
+from douyin_guaji.paths import stop_bundled_adb
 from douyin_guaji.runner import run
 
 
@@ -62,8 +63,9 @@ class _LineQueue:
 class _KeywordEditor(tk.Frame):
     """一条一条添加、删除，不再用多行文本。"""
 
-    def __init__(self, parent, items):
+    def __init__(self, parent, items, reset_items=None):
         super().__init__(parent, bg="#eef1f4")
+        self._reset_items = list(reset_items) if reset_items else None
         wrap = tk.Frame(self, bg="#ffffff", highlightbackground="#d5dbe3", highlightthickness=1)
         wrap.pack(fill="both", expand=True)
         self.listbox = tk.Listbox(
@@ -100,6 +102,13 @@ class _KeywordEditor(tk.Frame):
             activeforeground="#ffffff", activebackground="#9a3412",
             relief="flat", padx=12, pady=4, cursor="hand2",
         ).pack(side="left", padx=(8, 0))
+        if self._reset_items is not None:
+            tk.Button(
+                row, text="重置", command=self.reset_items,
+                font=("Microsoft YaHei UI", 10), fg="#ffffff", bg="#334155",
+                activeforeground="#ffffff", activebackground="#334155",
+                relief="flat", padx=12, pady=4, cursor="hand2",
+            ).pack(side="left", padx=(8, 0))
         self.listbox.bind("<Delete>", self.delete_selected)
 
     def items(self):
@@ -130,6 +139,20 @@ class _KeywordEditor(tk.Frame):
         for index in reversed(selected):
             self.listbox.delete(index)
         return "break"
+
+    def reset_items(self):
+        if not self._reset_items:
+            return
+        if not messagebox.askyesno(
+            "重置评论",
+            f"恢复为预置的 {len(self._reset_items)} 条评论？点保存后才会写入。",
+            parent=self.winfo_toplevel(),
+        ):
+            return
+        self.listbox.delete(0, "end")
+        for item in self._reset_items:
+            self.listbox.insert("end", item)
+        self.listbox.see(0)
 
 
 class App:
@@ -323,8 +346,8 @@ class App:
         control.request_restart()
 
     def _open_settings(self):
-        """刷视频评论可增删。福袋不再按奖品关键词筛选。"""
-        from douyin_guaji.paths import load_settings, save_settings
+        """关注名单、刷视频评论、直播随机点赞和评论。"""
+        from douyin_guaji.paths import DEFAULT_LIVE_COMMENTS, load_settings, save_settings
 
         settings = load_settings()
         dialog = tk.Toplevel(self.root)
@@ -332,11 +355,11 @@ class App:
         dialog.transient(self.root)
         dialog.grab_set()
         dialog.configure(bg="#eef1f4")
-        dialog.geometry("560x480")
-        dialog.minsize(480, 400)
+        dialog.geometry("620x680")
+        dialog.minsize(520, 520)
 
         tk.Label(
-            dialog, text="只要是福袋就参与。关注直播间按添加顺序轮换。",
+            dialog, text="只要是福袋就参与。等待时按设置随机点赞、发评论。",
             bg="#eef1f4", fg="#1c2430", font=("Microsoft YaHei UI", 11, "bold"),
         ).pack(anchor="w", padx=16, pady=(16, 8))
 
@@ -367,9 +390,39 @@ class App:
             "刷视频时随机发一条。输入后点「添加」，选中后点「删除」。",
         )
 
+        interact = tk.Frame(notebook, bg="#eef1f4")
+        notebook.add(interact, text="直播互动")
+        tk.Label(
+            interact,
+            text=f"在直播间等待福袋或开奖时，隔一会儿点几下赞，并随机发一条评论。评论可添加、删除；重置会恢复预置的 {len(DEFAULT_LIVE_COMMENTS)} 条。",
+            bg="#eef1f4", fg="#526070",
+            font=("Microsoft YaHei UI", 10), wraplength=540, justify="left",
+        ).pack(anchor="w", padx=12, pady=(12, 4))
+        like_var = tk.BooleanVar(value=bool(settings.get("random_like", True)))
+        comment_var = tk.BooleanVar(value=bool(settings.get("random_comment", True)))
+        checks = tk.Frame(interact, bg="#eef1f4")
+        checks.pack(anchor="w", padx=12, pady=(0, 8))
+        tk.Checkbutton(
+            checks, text="随机点赞", variable=like_var,
+            bg="#eef1f4", fg="#1c2430", font=("Microsoft YaHei UI", 11),
+            activebackground="#eef1f4", selectcolor="#ffffff",
+        ).pack(side="left", padx=(0, 16))
+        tk.Checkbutton(
+            checks, text="随机评论", variable=comment_var,
+            bg="#eef1f4", fg="#1c2430", font=("Microsoft YaHei UI", 11),
+            activebackground="#eef1f4", selectcolor="#ffffff",
+        ).pack(side="left")
+        live_value = settings.get("live_comments") or []
+        live_items = [str(item).strip() for item in live_value if str(item).strip()] if isinstance(live_value, list) else []
+        live_editor = _KeywordEditor(interact, live_items, reset_items=DEFAULT_LIVE_COMMENTS)
+        live_editor.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+
         def save():
             settings["followed_lives"] = follow_editor.items()
             settings["video_comment"] = comment_editor.items()
+            settings["live_comments"] = live_editor.items()
+            settings["random_like"] = bool(like_var.get())
+            settings["random_comment"] = bool(comment_var.get())
             path = save_settings(settings)
             self._append(f"设置已保存：{path}")
             dialog.destroy()
@@ -460,6 +513,7 @@ class App:
                 tray.stop()
             except Exception:
                 pass
+        stop_bundled_adb()
         try:
             self.root.destroy()
         except tk.TclError:

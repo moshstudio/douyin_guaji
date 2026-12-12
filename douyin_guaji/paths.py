@@ -9,6 +9,112 @@ from pathlib import Path
 
 from douyin_guaji.log import ConsoleLog, enable_ansi
 
+DEFAULT_LIVE_COMMENTS = [
+    "哈哈哈哈😂",
+    "笑死🤣",
+    "666👍",
+    "来了来了",
+    "支持一下❤️",
+    "蹲一个",
+    "围观👀",
+    "路过",
+    "前排",
+    "好看✨",
+    "牛啊🔥",
+    "可以可以",
+    "绝了",
+    "爱了❤️",
+    "冲冲冲",
+    "哈哈好",
+    "笑不活了😂",
+    "好家伙",
+    "啊这",
+    "确实",
+    "有点东西",
+    "气氛到位🎉",
+    "开心😄",
+    "嘿嘿",
+    "哇",
+    "顶",
+    "沙发",
+    "在的",
+    "没走",
+    "接着看",
+    "随便看看",
+    "热闹",
+    "氛围不错",
+    "好听🎵",
+    "舒服",
+    "乐呵",
+    "刚来",
+    "来晚了",
+    "还在",
+    "继续看",
+    "坐等",
+    "围观中",
+    "路过支持",
+    "加油💪",
+    "稳",
+    "中",
+    "行",
+    "可以的",
+    "不错👍",
+    "真不错",
+    "有内味了",
+    "哈哈这",
+    "笑死我了🤣",
+    "我先坐这",
+    "瞅一眼",
+    "看看",
+    "嗨",
+    "哟",
+    "噢",
+    "嘿嘿嘿",
+    "哈哈哈",
+    "哈哈哈哈哈哈",
+    "👏👏👏",
+    "❤️❤️",
+    "🔥🔥🔥",
+    "👍👍",
+    "😂😂😂",
+    "来啦",
+    "到了",
+    "在呢",
+    "接着嗨",
+    "真乐",
+    "有意思",
+    "好看哎",
+    "爱看",
+    "继续",
+    "冲",
+    "顶一个",
+    "板凳",
+    "后排",
+    "哈哈来了",
+    "笑出声了",
+    "太逗了😂",
+    "这波可以",
+    "快乐",
+    "轻松",
+    "好看的",
+    "支持支持",
+    "点赞了👍",
+    "在看",
+    "哈哈好家伙",
+    "🥳🥳",
+    "🌟",
+    "🤣🤣",
+    "🥰",
+    "来了😂",
+    "哈哈路过",
+    "嘿嘿支持",
+    "👀👀",
+    "🎉",
+    "哈哈稳",
+    "真行👍",
+]
+
+
 _DEFAULT_SETTINGS = {
     "contains_want": ["鱼竿", "钓箱", "钓杆", "鱼漂盒", "钓竿"],
     "contains_not_want": ["店铺红包", "窝米", "钓箱趣味贴纸", "鱼线", "钓鱼毛巾", "钻石", "巨物钓线"],
@@ -17,6 +123,9 @@ _DEFAULT_SETTINGS = {
         "Full of creativity, well-produced!",
         "Deep and meaningful content, so talented!",
     ],
+    "live_comments": list(DEFAULT_LIVE_COMMENTS),
+    "random_like": True,
+    "random_comment": True,
     "followed_lives": [],
     "device_offsets": {},
 }
@@ -63,6 +172,27 @@ _log_file = None
 _original_stdout = None
 
 
+def stop_bundled_adb():
+    """关掉打包目录里的 adb。否则退出后它还占着临时目录，窗口会提示删不掉。"""
+    if not getattr(sys, "frozen", False):
+        return
+    adb_exe = _bundle_root() / "adb" / "adb.exe"
+    if not adb_exe.is_file():
+        return
+    import subprocess
+
+    try:
+        subprocess.run(
+            [str(adb_exe), "kill-server"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=5,
+        )
+    except Exception:
+        pass
+
+
 def ensure_dirs():
     """只在应用数据目录里建运行目录，不在 exe 旁边生成文件。"""
     exe_dir = _exe_dir()
@@ -74,6 +204,36 @@ def ensure_dirs():
     adb_exe = adb_dir / "adb.exe"
     if adb_exe.exists():
         os.environ["PATH"] = str(adb_dir) + os.pathsep + os.environ.get("PATH", "")
+
+
+def load_setting(key, default=None):
+    """读取设置里的一项。设备偏移缺省是字典，其余缺省是列表。"""
+    settings = load_settings()
+    if default is None:
+        default = {} if key == "device_offsets" else []
+    value = settings.get(key, default)
+    return default if value is None else value
+
+
+def remember_device_offsets(device_offsets=None):
+    """把新设备的偏移值记到设置里，不覆盖已有记录。"""
+    if not device_offsets:
+        return False
+    settings = load_settings()
+    existing_map = settings.get("device_offsets") or {}
+    if not isinstance(existing_map, dict):
+        existing_map = {}
+    new_entries = {
+        device_id: offset
+        for device_id, offset in device_offsets.items()
+        if device_id not in existing_map
+    }
+    if not new_entries:
+        return False
+    existing_map.update(new_entries)
+    settings["device_offsets"] = existing_map
+    save_settings(settings)
+    return True
 
 
 def load_settings():
@@ -129,6 +289,7 @@ def setup_run_log():
         return LOG_DIR / f"{datetime.now():%Y-%m-%d}.log"
 
     ensure_dirs()
+    atexit.register(stop_bundled_adb)
     log_path = LOG_DIR / f"{datetime.now():%Y-%m-%d}.log"
     _original_stdout = sys.stdout
     enable_ansi(_original_stdout)
