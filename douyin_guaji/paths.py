@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -128,6 +129,11 @@ _DEFAULT_SETTINGS = {
     "random_comment": True,
     "followed_lives": [],
     "device_offsets": {},
+    "shutdown_mode": "off",
+    "shutdown_clock": "23:30",
+    "shutdown_minutes": 60,
+    "shutdown_deadline": None,
+    "shutdown_label": "",
 }
 
 
@@ -166,6 +172,7 @@ PIC_DIR = ROOT / "pic"
 PIC_SAVE_DIR = PIC_DIR / "save"
 TARGET_PIC_DIR = ROOT / "target_pic"
 SETTINGS_PATH = ROOT / "settings.json"
+_settings_lock = threading.RLock()
 SCREENSHOT_PATH = PIC_DIR / "screenshot.png"
 
 _log_file = None
@@ -238,33 +245,35 @@ def remember_device_offsets(device_offsets=None):
 
 def load_settings():
     """读取软件内的设置。没有文件时写入并返回内置默认值。"""
-    ensure_dirs()
-    if not SETTINGS_PATH.is_file():
-        defaults = json.loads(json.dumps(_DEFAULT_SETTINGS))
-        save_settings(defaults)
-        return defaults
-    try:
-        with open(SETTINGS_PATH, "r", encoding="utf-8") as file:
-            data = json.load(file)
-    except (OSError, json.JSONDecodeError):
-        data = {}
-    settings = json.loads(json.dumps(_DEFAULT_SETTINGS))
-    if isinstance(data, dict):
-        for key, default in _DEFAULT_SETTINGS.items():
-            value = data.get(key, default)
-            settings[key] = default if value is None else value
-    return settings
+    with _settings_lock:
+        ensure_dirs()
+        if not SETTINGS_PATH.is_file():
+            defaults = json.loads(json.dumps(_DEFAULT_SETTINGS))
+            save_settings(defaults)
+            return defaults
+        try:
+            with open(SETTINGS_PATH, "r", encoding="utf-8") as file:
+                data = json.load(file)
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        settings = json.loads(json.dumps(_DEFAULT_SETTINGS))
+        if isinstance(data, dict):
+            for key, default in _DEFAULT_SETTINGS.items():
+                value = data.get(key, default)
+                settings[key] = default if value is None else value
+        return settings
 
 
 def save_settings(settings):
     """把设置写到应用数据目录。"""
-    ensure_dirs()
-    stored = json.loads(json.dumps(_DEFAULT_SETTINGS))
-    if isinstance(settings, dict):
-        stored.update(settings)
-    with open(SETTINGS_PATH, "w", encoding="utf-8") as file:
-        json.dump(stored, file, indent=4, ensure_ascii=False)
-    return SETTINGS_PATH
+    with _settings_lock:
+        ensure_dirs()
+        stored = json.loads(json.dumps(_DEFAULT_SETTINGS))
+        if isinstance(settings, dict):
+            stored.update(settings)
+        with open(SETTINGS_PATH, "w", encoding="utf-8") as file:
+            json.dump(stored, file, indent=4, ensure_ascii=False)
+        return SETTINGS_PATH
 
 
 def ocr_model_dirs():

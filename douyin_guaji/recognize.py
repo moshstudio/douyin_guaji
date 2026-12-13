@@ -259,10 +259,184 @@ class Sight:
             print(e)
             return None
 
+    def _mmss_label(self, light, group, px):
+        """这排亮字是不是 MM:SS。
+
+        四个数字中间有一格冒号空档；冒号若被收成一块，就是中间那个上下两个点。
+        榜单标题和店名是一排汉字，没有这格空档，点下去会打开带货榜。
+        """
+        ordered = sorted(group, key=lambda item: item[1])
+        count = len(ordered)
+        if count not in (4, 5):
+            return False
+        widths = [item[3] - item[1] for item in ordered]
+        heights = [item[2] - item[0] for item in ordered]
+        if min(heights) <= 0 or max(heights) > min(heights) * 1.9:
+            return False
+
+        def colon_glyph(item):
+            y0, x0, y1, x1 = item
+            patch = light[y0:y1, x0:x1]
+            height = patch.shape[0]
+            if height < px(8):
+                return False
+            top = float(patch[: height // 3].mean())
+            middle = float(patch[height // 3: height * 2 // 3].mean())
+            bottom = float(patch[height * 2 // 3 :].mean())
+            return (
+                top > 0.12
+                and bottom > 0.12
+                and middle < 0.08
+                and middle < min(top, bottom) * 0.45
+            )
+
+        if count == 5:
+            if not colon_glyph(ordered[2]):
+                return False
+            if widths[2] > min(widths[i] for i in range(5) if i != 2) * 0.75:
+                return False
+            digit_widths = [widths[i] for i in range(5) if i != 2]
+        else:
+            gaps = [ordered[i + 1][1] - ordered[i][3] for i in range(3)]
+            if gaps[1] < max(gaps[0], gaps[2]) + px(3) or gaps[1] < px(4):
+                return False
+            digit_widths = widths
+        if min(digit_widths) <= 0 or max(digit_widths) > min(digit_widths) * 2.4:
+            return False
+        return True
+
+    def _fudai_from_countdown(self, image):
+        """福袋图标底部有一排 MM:SS。用这排数字定位袋子中心。
+
+        直播横幅上的红、紫、粉色块也会通过颜色扫描，点下去不是福袋。
+        倒计时贴在袋子下缘，横幅上没有这种窄黑底数字。
+        """
+        import numpy as np
+        from scipy import ndimage
+
+        if not isinstance(image, np.ndarray):
+            image = np.array(image)
+        height, width = image.shape[:2]
+        if height < 400 or width < 400:
+            return None
+        scale = width / 1080
+
+        def px(value):
+            return max(1, int(round(value * scale)))
+
+        band_top = int(height * 0.12)
+        band_bottom = int(height * 0.38)
+        band_right = int(width * 0.55)
+        if band_top >= band_bottom or band_right < 80:
+            return None
+        crop = image[band_top:band_bottom, :band_right]
+        red = crop[:, :, 0].astype(np.int16)
+        green = crop[:, :, 1].astype(np.int16)
+        blue = crop[:, :, 2].astype(np.int16)
+        light = (
+            (red > 175) & (green > 165) & (blue > 150)
+            & (np.abs(red - green) < 45) & (np.abs(green - blue) < 50)
+        )
+        labels, count = ndimage.label(light)
+        if count == 0:
+            return None
+        glyphs = []
+        for index, slices in enumerate(ndimage.find_objects(labels), 1):
+            if slices is None:
+                continue
+            ys, xs = slices
+            box_w = xs.stop - xs.start
+            box_h = ys.stop - ys.start
+            pixels = int((labels[ys, xs] == index).sum())
+            if px(6) <= box_w <= px(30) and px(8) <= box_h <= px(30) and pixels >= px(10):
+                glyphs.append((ys.start, xs.start, ys.stop, xs.stop))
+        glyphs.sort()
+        used = set()
+        found = None
+        for start, glyph in enumerate(glyphs):
+            if start in used:
+                continue
+            group = [glyph]
+            used.add(start)
+            changed = True
+            while changed:
+                changed = False
+                mid_y = (min(item[0] for item in group) + max(item[2] for item in group)) // 2
+                right = max(item[3] for item in group)
+                for other, candidate in enumerate(glyphs):
+                    if other in used:
+                        continue
+                    candidate_y = (candidate[0] + candidate[2]) // 2
+                    gap = candidate[1] - right
+                    if abs(candidate_y - mid_y) < px(16) and -px(4) <= gap < px(18):
+                        group.append(candidate)
+                        used.add(other)
+                        changed = True
+            if len(group) < 4:
+                continue
+            label_x0 = min(item[1] for item in group)
+            label_y0 = min(item[0] for item in group)
+            label_x1 = max(item[3] for item in group)
+            label_y1 = max(item[2] for item in group)
+            label_w = label_x1 - label_x0
+            label_h = label_y1 - label_y0
+            if not (px(40) <= label_w <= px(110) and px(12) <= label_h <= px(36)):
+                continue
+            if not self._mmss_label(light, group, px):
+                continue
+            label = crop[label_y0:label_y1, label_x0:label_x1]
+            luma = (label[:, :, 0].astype(np.int32) + label[:, :, 1] + label[:, :, 2]) // 3
+            digit = (label[:, :, 0] > 170) & (label[:, :, 1] > 160)
+            background = luma[~digit] if (~digit).any() else luma
+            if int(np.median(background)) > 160:
+                continue
+            icon_x0 = max(0, label_x0 - px(8))
+            icon_x1 = min(crop.shape[1], label_x1 + px(8))
+            icon_y1 = label_y0
+            icon_y0 = max(0, icon_y1 - px(90))
+            if icon_y0 >= icon_y1:
+                continue
+            patch = crop[icon_y0:icon_y1, icon_x0:icon_x1]
+            channel_r = patch[:, :, 0].astype(np.int16)
+            channel_g = patch[:, :, 1].astype(np.int16)
+            channel_b = patch[:, :, 2].astype(np.int16)
+            peak = np.maximum(np.maximum(channel_r, channel_g), channel_b)
+            sat = peak - np.minimum(np.minimum(channel_r, channel_g), channel_b)
+            icon = (sat > 40) & (peak > 100)
+            row_hit = np.where(icon.sum(axis=1) > px(12))[0]
+            col_hit = np.where(icon.sum(axis=0) > px(8))[0]
+            if row_hit.size == 0 or col_hit.size == 0:
+                continue
+            box_h = int(row_hit[-1] - row_hit[0])
+            box_w = int(col_hit[-1] - col_hit[0])
+            if not (px(40) <= box_w <= px(140) and px(36) <= box_h <= px(120)):
+                continue
+            if int(icon.sum()) < max(200, int(400 * scale * scale)):
+                continue
+            center_x = icon_x0 + (int(col_hit[0]) + int(col_hit[-1])) // 2
+            center_y = band_top + icon_y0 + (int(row_hit[0]) + int(row_hit[-1])) // 2
+            label_cx = (label_x0 + label_x1) // 2
+            if abs(center_x - label_cx) > px(30):
+                continue
+            if found is None or center_x < found[0]:
+                found = (center_x, center_y)
+        if found is None:
+            return None
+        ratio_x = self.resolution_ratio_x or width
+        ratio_y = self.resolution_ratio_y or height
+        return (
+            "福袋",
+            found[0] * 1080 // max(ratio_x, 1),
+            found[1] * 2400 // max(ratio_y, 1),
+        )
+
     def _scan_fudai_fast(self, image):
         """在图标带里一次算出福袋色块。逐点扩散会把没福袋的画面扫到一秒以上。"""
         import numpy as np
 
+        timed = self._fudai_from_countdown(image)
+        if timed:
+            return timed
         if not isinstance(image, np.ndarray):
             image = np.array(image)
         height, width = image.shape[:2]
@@ -530,7 +704,8 @@ class Sight:
     def _sheet_top_design(self):
         """当前截图里挡住上滑的半屏顶边，返回设计分辨率下的纵坐标。没有则返回 None。"""
         top = self._white_sheet_top()
-        if top is not None and top >= self.resolution_ratio_y * 0.28:
+        if top is not None and top >= self.resolution_ratio_y * 0.20:
+            top = self._colored_header_top(top)
             return top * 2400 // max(self.resolution_ratio_y, 1)
         return self._dark_sheet_top_from_frame()
 
@@ -1102,32 +1277,200 @@ class Sight:
         return "开心收下" in text or ("抖音支付" in text and "无门槛" in text)
 
     def _white_sheet_top(self):
-        """当前截图里大块白底抽屉的顶边。没有则返回 None。
+        """抽屉和直播画面的分界，返回这条横边的纵坐标。没有则返回 None。
 
-        要看到从暗到白的一条边。搜索页、个人页整屏偏白，没有这条边，不算抽屉。
+        不看抽屉是什么颜色。横边要跨过大部分屏宽，下面左右两边仍是同一块面板，
+        并往下延伸一段。底部那条商品栏、普通直播画面没有这条边。
         """
         try:
             image = self.screen.get_frame()
             height, width = image.shape[:2]
-            x0 = int(width * 0.08)
-            x1 = int(width * 0.92)
+            if height < 400 or width < 400:
+                return None
+            x0 = int(width * 0.10)
+            x1 = int(width * 0.90)
             y0 = int(height * 0.16)
             y1 = int(height * 0.72)
-            band = image[y0:y1, x0:x1:3]
-            white = (band[:, :, 0] > 245) & (band[:, :, 1] > 245) & (band[:, :, 2] > 245)
-            ratios = white.mean(axis=1)
-            lookback = 8
-            for edge in range(lookback, len(ratios) - 8):
-                if ratios[edge] < 0.9:
+            if y0 >= y1 or x0 >= x1:
+                return None
+            step = 2
+            band = image[y0:y1:step, x0:x1:4].astype(np.int16)
+            if band.shape[0] < 24:
+                return None
+            luma = band.mean(axis=2)
+            delta = np.abs(luma[1:] - luma[:-1])
+            span = (delta > 20).mean(axis=1)
+            strength = delta.mean(axis=1)
+            left = image[:, int(width * 0.02):int(width * 0.10):2].astype(np.int16).mean(axis=1)
+            right = image[:, int(width * 0.90):int(width * 0.98):2].astype(np.int16).mean(axis=1)
+            run = int(height * 0.16)
+            for index in range(6, len(span) - 2):
+                if span[index] < 0.48 or strength[index] < 14:
                     continue
-                if float(ratios[edge - lookback:edge].mean()) >= 0.45:
+                top = int(y0 + (index + 1) * step)
+                bottom = min(height - 4, top + run)
+                if bottom - top < int(run * 0.8):
                     continue
-                if float(ratios[edge:edge + 12].mean()) < 0.85:
+                left_run = left[top + 6:bottom:3]
+                right_run = right[top + 6:bottom:3]
+                if len(left_run) < 8:
                     continue
-                return int(y0 + edge)
+                left_drift = float(np.abs(left_run - left_run.mean()).mean())
+                right_drift = float(np.abs(right_run - right_run.mean()).mean())
+                side_gap = abs(float(left_run.mean() - right_run.mean()))
+                if left_drift > 18 or right_drift > 18 or side_gap > 28:
+                    continue
+                above = float(image[max(0, top - 40):max(1, top - 4), x0:x1:6].astype(np.int16).mean())
+                below = float(image[top + 8:top + 40, x0:x1:6].astype(np.int16).mean())
+                if abs(above - below) < 12:
+                    continue
+                return top
         except (OSError, ValueError, ImportError) as exc:
             print(exc)
         return None
+
+    def _mark_is_close_x(self, mask):
+        """小叉：四角和中心有笔画，四边中点比较空。圆圈和感叹号不是。"""
+        height, width = mask.shape[:2]
+        if not (14 <= width <= 44 and 14 <= height <= 44):
+            return False
+        if not 0.72 <= width / max(height, 1) <= 1.4:
+            return False
+        fill = float(mask.mean())
+        if not 0.16 <= fill <= 0.62:
+            return False
+        corner_h = max(height // 4, 1)
+        corner_w = max(width // 4, 1)
+
+        def fraction(y0, y1, x0, x1):
+            piece = mask[y0:y1, x0:x1]
+            if piece.size == 0:
+                return 0.0
+            return float(piece.mean())
+
+        corners = (
+            fraction(0, corner_h, 0, corner_w),
+            fraction(0, corner_h, width - corner_w, width),
+            fraction(height - corner_h, height, 0, corner_w),
+            fraction(height - corner_h, height, width - corner_w, width),
+        )
+        mid_y0 = max(height // 2 - corner_h // 2, 0)
+        mid_x0 = max(width // 2 - corner_w // 2, 0)
+        center = fraction(mid_y0, mid_y0 + corner_h, mid_x0, mid_x0 + corner_w)
+        sides = (
+            fraction(0, corner_h, mid_x0, mid_x0 + corner_w),
+            fraction(height - corner_h, height, mid_x0, mid_x0 + corner_w),
+            fraction(mid_y0, mid_y0 + corner_h, 0, corner_w),
+            fraction(mid_y0, mid_y0 + corner_h, width - corner_w, width),
+        )
+        if min(corners) < 0.12 or center < 0.12:
+            return False
+        return float(np.mean(sides)) < float(np.mean(corners)) * 0.9
+
+    def _sheet_close_point(self, top):
+        """抽屉顶栏右侧的关闭叉，返回实际像素。说明圆圈和省略号不要。"""
+        try:
+            from scipy import ndimage
+            frame = self.screen.get_frame()
+        except (OSError, ValueError, ImportError):
+            return None
+        height, width = frame.shape[:2]
+        x0 = int(width * 0.76)
+        x1 = min(width - 2, int(width * 0.985))
+        y0 = max(0, int(top) + 6)
+        y1 = min(height - 2, int(top) + int(height * 0.10))
+        if y0 >= y1 or x0 >= x1:
+            return None
+        crop = frame[y0:y1, x0:x1]
+        luma = crop.astype(np.int16).mean(axis=2)
+        background = float(np.median(luma))
+        if background >= 150:
+            mark = luma < min(background - 45, 130)
+        else:
+            mark = luma > max(background + 45, 185)
+        labels, count = ndimage.label(mark)
+        if count == 0:
+            return None
+        best = None
+        for index, slices in enumerate(ndimage.find_objects(labels), start=1):
+            if slices is None:
+                continue
+            ys, xs = slices
+            glyph = labels[ys, xs] == index
+            if not self._mark_is_close_x(glyph):
+                continue
+            center_x = x0 + (xs.start + xs.stop) // 2
+            center_y = y0 + (ys.start + ys.stop) // 2
+            # 越靠右、越靠上越像关闭
+            rank = center_x * 3 - center_y
+            if best is None or rank > best[0]:
+                best = (rank, center_x, center_y)
+        if best is None:
+            return None
+        return best[1], best[2]
+
+    def _colored_header_top(self, top):
+        """白底上沿上面如果还有一整条彩头，返回彩头真正的顶边。没有则返回原上沿。
+
+        带货榜是上粉下白。白名单体的横边在页签下面，正上方仍是榜单标题和页签。
+        彩头顶边是画面中部从直播突然变亮的那一条。
+        """
+        try:
+            frame = self.screen.get_frame()
+        except (OSError, ValueError):
+            return int(top)
+        height, width = frame.shape[:2]
+        top = int(top)
+        if top < int(height * 0.22):
+            return top
+        x0 = int(width * 0.34)
+        x1 = int(width * 0.66)
+        center = frame[:, x0:x1].astype(np.int16).mean(axis=(1, 2))
+        best_y = top
+        best_jump = 0.0
+        start = int(height * 0.12) + 12
+        for y in range(start, top - 16):
+            above = float(center[y - 12:y].mean())
+            below = float(center[y:y + 12].mean())
+            jump = below - above
+            if jump > best_jump and below > 110 and above < below - 40:
+                best_jump = jump
+                best_y = y
+        if best_jump < 48 or top - best_y < 36:
+            return top
+        return best_y
+
+    def _blank_above_sheet(self, top):
+        """抽屉上沿上方一块比较平的直播画面，用来点空白关闭。返回实际像素。"""
+        frame = self.screen.get_frame()
+        height, width = frame.shape[:2]
+        top = self._colored_header_top(top)
+        y1 = max(0, top - 28)
+        y0 = max(int(height * 0.10), y1 - int(height * 0.12))
+        if y1 - y0 < 24:
+            return width // 2, max(int(height * 0.12), top - 80)
+        x0 = int(width * 0.30)
+        x1 = int(width * 0.70)
+        band = frame[y0:y1, x0:x1]
+        best = None
+        window_h, window_w = 28, 36
+        for top_offset in range(0, band.shape[0] - window_h, 8):
+            for left_offset in range(0, band.shape[1] - window_w, 12):
+                patch = band[top_offset:top_offset + window_h, left_offset:left_offset + window_w]
+                values = patch.astype(np.int16)
+                # 彩头和选中页签又平又亮，点上去只会切页签，不会关抽屉。
+                if float(values.mean()) > 175:
+                    continue
+                score = float(values.std())
+                if best is None or score < best[0]:
+                    best = (
+                        score,
+                        x0 + left_offset + window_w // 2,
+                        y0 + top_offset + window_h // 2,
+                    )
+        if best is None:
+            return width // 2, max(int(height * 0.12), y1 - 40)
+        return best[1], best[2]
 
     def _gift_sheet_top(self):
         """礼物列表的顶边。整宽突然变黑，并一直盖到屏幕底部，右下角有「赠送」。
@@ -1223,26 +1566,8 @@ class Sight:
         return bool(found)
 
     def _open_member_close_point(self, top):
-        """开通会员抽屉右上角的关闭按钮，返回实际像素坐标"""
-        frame = self.screen.get_frame()
-        height, width = frame.shape[:2]
-        x0 = int(width * 0.88)
-        x1 = int(width * 0.97)
-        y0 = top + 40
-        y1 = min(height, top + 140)
-        if y0 >= y1 or x0 >= x1 or y0 < 0:
-            return None
-        crop = frame[y0:y1, x0:x1].astype(np.int16)
-        red, green, blue = crop[:, :, 0], crop[:, :, 1], crop[:, :, 2]
-        hit = (red < 170) & (green < 170) & (blue < 170) & (np.abs(red - green) < 40) & (np.abs(green - blue) < 40)
-        ys, xs = np.where(hit)
-        if ys.size < 40:
-            return None
-        box_w = int(xs.max() - xs.min())
-        box_h = int(ys.max() - ys.min())
-        if not (12 <= box_w <= 70 and 12 <= box_h <= 70):
-            return None
-        return int(xs.sum() // ys.size) + x0, int(ys.sum() // ys.size) + y0
+        """抽屉右上角的关闭叉，返回实际像素坐标。没有叉则返回 None。"""
+        return self._sheet_close_point(top)
 
     def _looks_like_exhibition_hall(self):
         """展馆是上深下木色的大半屏。普通直播画面很少同时有这两块。"""
@@ -1443,6 +1768,53 @@ class Sight:
             groups.append((cx, cy, area))
         cx, cy, _area = max(groups, key=lambda item: item[0])
         return cx, cy
+
+    def find_pink_send_pill(self, top, bottom):
+        """输入框右侧的粉色发送块。调用方已经把范围收在键盘上方那一行。"""
+        try:
+            from scipy import ndimage
+            frame = self.screen.get_frame()
+        except (OSError, ImportError, ValueError):
+            return None
+        height, width = frame.shape[:2]
+        y0 = max(0, min(int(top), height - 1))
+        y1 = max(y0 + 1, min(int(bottom), height))
+        x0 = int(width * 0.62)
+        x1 = width
+        crop = frame[y0:y1, x0:x1]
+        if crop.size == 0:
+            return None
+        red = crop[:, :, 0].astype(np.int16)
+        green = crop[:, :, 1].astype(np.int16)
+        blue = crop[:, :, 2].astype(np.int16)
+        pink = (
+            (red > 200) & (green < 130) & (blue < 180)
+            & (red > green + 70) & (red > blue + 30)
+        )
+        labels, _count = ndimage.label(pink)
+        best = None
+        for index, slices in enumerate(ndimage.find_objects(labels), start=1):
+            if slices is None:
+                continue
+            ys, xs = slices
+            pill_h = ys.stop - ys.start
+            pill_w = xs.stop - xs.start
+            if not (70 <= pill_w <= 280 and 36 <= pill_h <= 130):
+                continue
+            if pill_w < pill_h * 0.85:
+                continue
+            area = int((labels[slices] == index).sum())
+            if area < pill_w * pill_h * 0.45:
+                continue
+            cx = x0 + (xs.start + xs.stop) // 2
+            cy = y0 + (ys.start + ys.stop) // 2
+            if cx < width * 0.70:
+                continue
+            if best is None or area > best[2]:
+                best = (cx, cy, area)
+        if best is None:
+            return None
+        return best[0], best[1]
 
     def _comment_panel_open(self):
         """评论列表或键盘还盖在直播间上。单凭「发送」两个字不够，避免误按返回退出直播。"""

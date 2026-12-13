@@ -38,6 +38,129 @@ def pending_follow_names(names, skipped):
     return [name for name in names if name not in skipped_names]
 
 
+_EMOJI_RE = re.compile(
+    "["
+    "\U0001F1E6-\U0001F1FF"
+    "\U0001F300-\U0001FAFF"
+    "\U00002600-\U000027BF"
+    "\u200d"
+    "\ufe0f"
+    "\u20e3"
+    "]+"
+)
+_KEYBOARD_KEYS = ("符号", "123", "ABC", "abc")
+
+
+def comment_core(text):
+    """去掉空白和表情。输入框里的字经常认不出表情。"""
+    compact = re.sub(r"\s+", "", text or "")
+    return _EMOJI_RE.sub("", compact)
+
+
+def comment_text_matches(seen, comment):
+    """识别结果是不是这条评论。少认一两个字、或把表情丢掉，都算对上。"""
+    core = comment_core(comment)
+    folded = comment_core(seen)
+    if not core or not folded:
+        return False
+    if core in folded:
+        return True
+    return folded in core and len(folded) >= 2 and len(folded) * 2 >= len(core)
+
+
+def _send_click_x(compact, left, right, width):
+    """「发送」两个字的点击位置。字和按钮被认成一块时，点这块的右缘。"""
+    if "评论" in compact:
+        return None
+    if compact == "发送":
+        center = (left + right) / 2
+        if center < width * 0.58:
+            return None
+        return center
+    if compact.endswith("发送") and right > width * 0.75 and (right - left) > width * 0.18:
+        return right - 70
+    return None
+
+
+def _comment_hits(regions, comment, width, height):
+    """拆出键盘行、输入框旁的发送、评论文字、还有「说点什么」。"""
+    keyboard_y = None
+    sends = []
+    text_ys = []
+    placeholders = []
+    parsed = []
+    for text, left, top, right, bottom in regions:
+        compact = re.sub(r"\s+", "", text or "")
+        if not compact:
+            continue
+        cy = (float(top) + float(bottom)) / 2
+        parsed.append((compact, float(left), float(right), cy))
+        if cy > height * 0.75 and compact in _KEYBOARD_KEYS:
+            if keyboard_y is None or cy < keyboard_y:
+                keyboard_y = cy
+        elif (
+            cy > height * 0.78
+            and compact == "符"
+            and (float(right) - float(left)) < width * 0.22
+        ):
+            if keyboard_y is None or cy < keyboard_y:
+                keyboard_y = cy
+    for compact, left, right, cy in parsed:
+        if "说点" in compact:
+            placeholders.append(cy)
+        if comment_text_matches(compact, comment):
+            text_ys.append(cy)
+        send_x = _send_click_x(compact, left, right, width)
+        # 输入框贴在键盘上方，大约在屏幕八成五的位置。只丢掉最底一行按键。
+        if send_x is None or cy > height * 0.93:
+            continue
+        if keyboard_y is not None and cy > keyboard_y - 70:
+            continue
+        sends.append((send_x, cy))
+    return keyboard_y, sends, text_ys, placeholders
+
+
+def pick_comment_send(regions, comment, width, height):
+    """输入框右侧的发送。
+
+    弹幕里常有同一句话，不能拿那一行去对按钮。
+    键盘最底行也有一颗「发送」，点了不会把评论发出去。
+    """
+    _keyboard_y, sends, text_ys, placeholders = _comment_hits(regions, comment, width, height)
+    if sends and text_ys:
+        best = None
+        best_gap = None
+        for sx, sy in sends:
+            gap = min(abs(sy - ty) for ty in text_ys)
+            if gap > 140:
+                continue
+            if best is None or gap < best_gap:
+                best = (sx, sy)
+                best_gap = gap
+        if best is not None:
+            return best
+    if comment_core(comment) or not sends:
+        return None
+    sx, sy = max(sends, key=lambda item: item[1])
+    if any(abs(py - sy) < 100 for py in placeholders):
+        return None
+    return sx, sy
+
+
+def comment_input_row(regions, comment, width, height):
+    """评论写在键盘上方那一行时，返回这一行的纵坐标。更高处的弹幕不算。"""
+    if not comment_core(comment):
+        return None
+    keyboard_y, _sends, text_ys, _placeholders = _comment_hits(regions, comment, width, height)
+    # 输入框在键盘上方，这台手机上大约在屏幕八成五的高度，不在画面中部。
+    near = [y for y in text_ys if height * 0.40 < y < height * 0.93]
+    if keyboard_y is not None:
+        near = [y for y in near if y < keyboard_y - 70]
+    if not near:
+        return None
+    return max(near)
+
+
 class FudaiLottery:
     """福袋抽奖：看直播间、参与福袋、等开奖、领奖。"""
 
@@ -155,9 +278,67 @@ class FudaiLottery:
         matched = self._matched_follow_name(text)
         if matched:
             self._current_watch_name = matched
+            self._show_room(matched)
             return matched
         cleaned = re.sub(r"\s+", "", text or "")
+        if cleaned:
+            self._show_room(cleaned)
         return cleaned or None
+
+    def _show_room(self, name):
+        """把当前直播间名字交给界面。空字符串表示还没认出。"""
+        from douyin_guaji.control import set_current_room
+
+        set_current_room(re.sub(r"\s+", "", name or ""))
+
+    def _remember_open_room(self):
+        """读左上角名字并显示。对上关注名单时记下这场。"""
+        self.screen.get_screenshot(self.device_id)
+        if not self.is_in_live_room(refresh=False, check_ended=False):
+            self._current_watch_name = None
+            self._show_room("")
+            return ""
+        anchor = self.read_anchor_name()
+        matched = self._matched_follow_name(anchor)
+        self._current_watch_name = matched
+        self._show_room(matched or anchor)
+        return matched or anchor
+
+    def _apply_room_switch(self, name, stats):
+        """离开当前画面，进入设置里指定的直播间。"""
+        from douyin_guaji.control import begin_switch, end_switch, pending_switch
+
+        target = pending_switch() or name
+        begin_switch()
+        try:
+            if not self._current_watch_name:
+                self._remember_open_room()
+            if self._current_watch_name == target:
+                self.screen.get_screenshot(self.device_id)
+                if self.is_in_live_room(refresh=False, check_ended=True):
+                    print(f"已经在直播间：{target}")
+                    self._show_room(target)
+                    self._search_room_active = False
+                    self._skip_names.discard(target)
+                    self._reset_room_wait(stats)
+                    return True
+            print(f"切换到直播间：{target}")
+            self.leave_live_room()
+            if self.enter_named_live(target):
+                self._current_watch_name = target
+                self._search_room_active = False
+                self._skip_names.discard(target)
+                self._reset_room_wait(stats)
+                self._show_room(target)
+                print(f"已切换到直播间：{target}")
+                return True
+            print(f"没能进入 {target}")
+            self._current_watch_name = None
+            self._skip_names.add(target)
+            self._show_room("")
+            return False
+        finally:
+            end_switch(target)
 
     def reenter_current_live(self, stats, reason=""):
         """退出再进当前直播间，用来刷新迟迟不出现的福袋图标。"""
@@ -505,6 +686,7 @@ class FudaiLottery:
             self._fling_next_live_room()
             self.actions.delay(1)
         print(reason)
+        self._remember_open_room()
 
     def click(self, x=500, y=500):
         """调整比例后点击坐标位置"""
@@ -883,6 +1065,7 @@ class FudaiLottery:
         self._current_watch_name = matched
         self._search_room_active = matched is None
         self._reset_room_wait(stats)
+        self._show_room(matched or anchor)
         print(f"已从当前页面进入直播间：{anchor or '未识别'}")
 
     def read_anchor_name(self):
@@ -1028,6 +1211,7 @@ class FudaiLottery:
             matched = self._matched_follow_name(anchor)
             if not anchor or matched == name or (matched is None and names_match(name, anchor)):
                 print(f"已进入关注直播间：{name}")
+                self._show_room(name)
                 return True
             print(f"进入的是 {anchor}，不是 {name}，退出")
             self.leave_live_room()
@@ -1119,6 +1303,7 @@ class FudaiLottery:
                 self.tap_history_keyword(word, cx, cy)
                 self.screen.get_screenshot(self.device_id)
                 if self.enter_live_from_search_results(refresh=False):
+                    self._remember_open_room()
                     return True
                 # 无直播：回搜索页换下一个
                 self.actions.click_back(self.device_id)
@@ -1359,24 +1544,24 @@ class FudaiLottery:
         return True
 
     def _generic_white_sheet_blocking(self, top):
-        """白底从直播画面上盖下来，且右上角仍是直播间关闭叉。"""
-        if top is None or top < self.resolution_ratio_y * 0.28:
+        """面板从直播画面上盖下来，且右上角仍是直播间关闭叉。"""
+        if top is None or top < self.resolution_ratio_y * 0.20:
             return False
         return self._has_live_close_button()
 
     def _close_generic_white_sheet(self, top, tapped_outside):
-        """点抽屉右上角关闭；没有叉就点上方直播画面一次。返回 (是否已点, 是否点过外部)。"""
+        """有叉就点叉，没有就点抽屉上方的空白。返回 (是否已点, 是否点过外部)。"""
         point = self._open_member_close_point(top)
         if point:
-            print("关闭抽屉")
+            print("点击关闭叉，关闭抽屉")
             self.actions.click(self.device_id, point[0], point[1])
             self.actions.delay(0.8)
             return True, tapped_outside
         if tapped_outside:
             return False, tapped_outside
-        design_top = top * 2400 // max(self.resolution_ratio_y, 1)
-        print("点击抽屉外部，关闭抽屉")
-        self.click(540, max(180, design_top - 160))
+        blank_x, blank_y = self.sight._blank_above_sheet(top)
+        print("点击抽屉上方空白，关闭抽屉")
+        self.actions.click(self.device_id, blank_x, blank_y)
         self.actions.delay(0.8)
         return True, True
 
@@ -1425,7 +1610,11 @@ class FudaiLottery:
                     acted = True
                 elif white is not None and allow_ocr and self._dismiss_member_center_title():
                     acted = True
-                elif white is not None and self._generic_white_sheet_blocking(white):
+                elif (
+                    white is not None
+                    and self._generic_white_sheet_blocking(white)
+                    and not (keep_fudai and self.fudai_sheet_is_open())
+                ):
                     acted, tapped_outside = self._close_generic_white_sheet(white, tapped_outside)
                 elif fudai_open:
                     acted = self._dismiss_sheets_blocking_swipe()
@@ -1872,35 +2061,17 @@ class FudaiLottery:
         self.actions.delay(0.6)
 
     def _comment_send_point(self, comment):
-        """输入框同一行右侧的「发送」。键盘最底行也有一颗，点了不会发出评论。"""
+        """输入框右侧的发送。弹幕里的同一句话、键盘底行的发送都不点。"""
         height = self.resolution_ratio_y
         width = self.resolution_ratio_x
         regions = self.vision.list_ocr_regions(0, int(height * 0.32), width, int(height * 0.98))
-        compact_comment = re.sub(r"\s+", "", comment or "")
-        text_y = None
-        keyboard_y = None
-        sends = []
-        for text, left, top, right, bottom in regions:
-            compact = re.sub(r"\s+", "", text or "")
-            cy = (top + bottom) / 2
-            if compact in ("符号", "123") and cy > height * 0.80:
-                keyboard_y = cy
-            if compact_comment and (compact == compact_comment or compact.startswith(compact_comment)):
-                text_y = cy
-            if compact == "发送":
-                sends.append(((left + right) / 2, cy))
-        if text_y is None:
+        point = pick_comment_send(regions, comment, width, height)
+        if point is not None:
+            return point
+        row = comment_input_row(regions, comment, width, height)
+        if row is None:
             return None
-        same_row = []
-        for cx, cy in sends:
-            if abs(cy - text_y) > 80:
-                continue
-            if keyboard_y is not None and abs(cy - keyboard_y) < 50:
-                continue
-            same_row.append((cx, cy))
-        if not same_row:
-            return None
-        return same_row[0]
+        return self.sight.find_pink_send_pill(row - 90, row + 90)
 
     def _send_live_comment(self, comments):
         """点开「说点什么」，写入一条预置评论，再点输入框旁边的发送。"""
@@ -2012,6 +2183,7 @@ class FudaiLottery:
                 self._search_room_active = False
                 self._reset_room_wait(stats)
                 self._known_outside = False
+                self._show_room(matched or anchor)
                 print(f"当前已在直播间，先看本场福袋：{anchor or '未识别'}")
                 return
             if self.is_on_search_result_page(refresh=False):
@@ -2336,30 +2508,46 @@ class FudaiLottery:
             return False
 
         # 主循环：不在直播间则等待；进房后抽福袋；结束后搜索历史进房
-        from douyin_guaji.control import RestartRequested, checkpoint
+        from douyin_guaji.control import (
+            RestartRequested, SwitchRequested, arm_room_switch, checkpoint,
+        )
 
+        self._show_room("")
         stats = initialize()
         started_here = False
-        while True:
-            checkpoint()
-            if not started_here:
-                started_here = True
-                self._adopt_starting_page(stats)
-            try:
-                self._choujiang_round(
-                    stats, needswitch, wait_minutes,
-                    handle_closed_live_room, handle_live_room_list,
-                    handle_no_fudai_time, handle_fudai_click, get_fudai_info,
-                    handle_fudai_content, handle_switch_live_room, handle_wait_time,
-                    handle_countdown, handle_countdown_check,
-                    handle_failed_participation, handle_after_draw,
-                )
-            except RestartRequested:
-                # 用户点了重新开始：交给 runner 重建挂机，不要当成本轮异常
-                raise
-            except Exception as exc:
-                print(f"本轮出错：{exc}")
-                self.actions.delay(3)
+        arm_room_switch(True)
+        try:
+            while True:
+                try:
+                    checkpoint()
+                    if not started_here:
+                        started_here = True
+                        self._adopt_starting_page(stats)
+                    self._choujiang_round(
+                        stats, needswitch, wait_minutes,
+                        handle_closed_live_room, handle_live_room_list,
+                        handle_no_fudai_time, handle_fudai_click, get_fudai_info,
+                        handle_fudai_content, handle_switch_live_room, handle_wait_time,
+                        handle_countdown, handle_countdown_check,
+                        handle_failed_participation, handle_after_draw,
+                    )
+                except SwitchRequested as requested:
+                    started_here = True
+                    try:
+                        self._apply_room_switch(requested.name, stats)
+                    except RestartRequested:
+                        raise
+                    except Exception as exc:
+                        print(f"切换直播间出错：{exc}")
+                        self.actions.delay(3)
+                except RestartRequested:
+                    # 用户点了重新开始：交给 runner 重建挂机，不要当成本轮异常
+                    raise
+                except Exception as exc:
+                    print(f"本轮出错：{exc}")
+                    self.actions.delay(3)
+        finally:
+            arm_room_switch(False)
 
     def _choujiang_round(
         self, stats, needswitch, wait_minutes,

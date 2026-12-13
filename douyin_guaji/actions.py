@@ -14,17 +14,24 @@ from douyin_guaji.adb import adb, command_output, run
 class Actions:
     """对手机下手。调用方自己决定点哪里。"""
 
+    def connected_devices(self, timeout=None):
+        """当前处于 device 状态的手机，不含未授权的。"""
+        totalstring = command_output(["adb", "devices"], timeout=timeout)
+        pattern = r"(\b(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?::[0-9]+)?|[A-Za-z0-9]{8,})\b)\s*device\b"
+        return re.findall(pattern, totalstring)
+
     def select_device(self):
         """选择需要连接的设备"""
-        totalstring = command_output(["adb", "devices"])
-        pattern = r"(\b(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?::[0-9]+)?|[A-Za-z0-9]{8,})\b)\s*device\b"
-        devicelist = re.findall(pattern, totalstring)
+        from douyin_guaji.control import choose_device, note_device
+
+        devicelist = self.connected_devices()
         devicenum = len(devicelist)
         if devicenum == 0:
             print("当前无设备连接电脑,请检查设备连接情况!")
             return False
         elif devicenum == 1:
             print("当前有一台设备连接，编号:%s." % devicelist[0])
+            note_device(devicelist[0])
             return devicelist[0]
         else:
             print("当前存在多台设备连接，请选择一台")
@@ -36,12 +43,31 @@ class Actions:
                 label = "%s:%s---%s" % (i + 1, devicelist[i], modestring)
                 print(label)
                 choices.append((i + 1, devicelist[i], label))
-            from douyin_guaji.control import choose_device
-
             chosen = choose_device(choices)
             if chosen:
+                note_device(chosen)
                 return chosen
+            note_device(choices[0][1])
             return choices[0][1]
+
+    def device_for_shutdown(self):
+        """定时关闭用。优先刚才挂机的那台，不弹出选择框。"""
+        from douyin_guaji.control import current_device, note_device
+
+        devices = self.connected_devices(timeout=15)
+        if not devices:
+            print("当前无设备连接电脑，无法退出抖音")
+            return False
+        preferred = current_device()
+        if preferred in devices:
+            return preferred
+        chosen = devices[0]
+        if len(devices) > 1:
+            print(f"定时关闭：连接了多台手机，先关闭 {chosen}")
+        else:
+            print(f"当前有一台设备连接，编号:{chosen}.")
+        note_device(chosen)
+        return chosen
 
     def get_current_hour(self):
         """获取当前的时间小时数"""
@@ -128,6 +154,10 @@ class Actions:
 
     def open_url(self, device_id, url):
         """用系统打开一个链接，用来进抖音搜索。"""
+        from douyin_guaji.control import ShutdownRequested, should_abort
+
+        if should_abort():
+            raise ShutdownRequested()
         adb([
             "adb", "-s", device_id, "shell", "am", "start",
             "-a", "android.intent.action.VIEW", "-d", url,
@@ -227,6 +257,10 @@ class Actions:
 
     def start_douyin_app(self, device_id):
         """启动抖音"""
+        from douyin_guaji.control import ShutdownRequested, should_abort
+
+        if should_abort():
+            raise ShutdownRequested()
         try:
             package_name = self.get_douyin_package_name(device_id)
             component = self.get_douyin_activity_name(device_id, package_name)
@@ -247,3 +281,85 @@ class Actions:
             self.delay(2)
         except Exception as e:
             print(f"关闭应用时出错: {e}")
+
+    def list_douyin_packages(self, device_id):
+        """手机上名称里带 aweme 的包，抖音和极速版都会算上。"""
+        output = command_output(
+            ["adb", "-s", device_id, "shell", "pm", "list", "packages"],
+            timeout=20,
+        )
+        names = []
+        for line in output.splitlines():
+            if "aweme" in line and ":" in line:
+                name = line.split(":", 1)[1].strip()
+                if name and name not in names:
+                    names.append(name)
+        return names
+
+    def screen_is_on(self, device_id):
+        """True 亮屏，False 已熄，None 看不出来。"""
+        try:
+            output = command_output(
+                ["adb", "-s", device_id, "shell", "dumpsys", "power"],
+                timeout=8,
+            )
+        except Exception:
+            return None
+        if "mWakefulness=Awake" in output:
+            return True
+        if "mWakefulness=Asleep" in output or "mWakefulness=Dozing" in output:
+            return False
+        return None
+
+    def lock_screen(self, device_id):
+        """熄屏锁屏。先发休眠键；屏幕还亮着再补一次电源键。"""
+        run(
+            ["adb", "-s", device_id, "shell", "input", "keyevent", "223"],
+            timeout=10,
+        )
+        time.sleep(0.8)
+        state = self.screen_is_on(device_id)
+        if state is True:
+            run(
+                ["adb", "-s", device_id, "shell", "input", "keyevent", "26"],
+                timeout=10,
+            )
+            time.sleep(0.5)
+            state = self.screen_is_on(device_id)
+            if state is True:
+                print("已发送锁屏，但这台手机屏幕还亮着")
+                return False
+        print("已锁屏")
+        return True
+
+    def exit_douyin_and_lock(self, device_id):
+        """定时关闭：强制退出抖音（含极速版），再熄屏锁屏。返回给界面的一句话。"""
+        from douyin_guaji.paths import ensure_dirs
+
+        ensure_dirs()
+        stopped = []
+        try:
+            packages = self.list_douyin_packages(device_id)
+            if not packages:
+                print("没有找到抖音")
+            for name in packages:
+                run(
+                    ["adb", "-s", device_id, "shell", "am", "force-stop", name],
+                    timeout=15,
+                )
+                stopped.append(name)
+                print(f"已退出：{name}")
+        except Exception as exc:
+            print(f"退出抖音时出错：{exc}")
+        try:
+            locked = self.lock_screen(device_id)
+        except Exception as exc:
+            print(f"锁屏时出错：{exc}")
+            locked = False
+        if stopped and locked:
+            return "已关闭"
+        if stopped:
+            return "未锁屏"
+        if locked:
+            return "未找到抖音"
+        return "关闭失败"

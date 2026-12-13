@@ -13,13 +13,15 @@ os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def run(args, check=False, capture=False, text=False):
+def run(args, check=False, capture=False, text=False, timeout=None):
     """执行命令，不弹控制台窗口。"""
     kwargs = {
         "args": args,
         "check": check,
         "creationflags": _NO_WINDOW,
     }
+    if timeout is not None:
+        kwargs["timeout"] = timeout
     if capture:
         kwargs["capture_output"] = True
         kwargs["text"] = text
@@ -34,11 +36,11 @@ def adb(args, check=False):
     return run(args, check=check)
 
 
-def command_output(args):
+def command_output(args, timeout=None):
     """执行命令并取回文本。用完即关闭管道，避免长时间运行漏掉句柄。"""
     if isinstance(args, str):
         args = args.split()
-    result = run(args, capture=True)
+    result = run(args, capture=True, timeout=timeout)
     return result.stdout.decode("utf-8", errors="replace")
 
 
