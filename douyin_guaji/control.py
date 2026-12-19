@@ -38,6 +38,8 @@ _switch_to = None
 _switch_busy = False
 _switch_armed = False
 _device_id = ""
+_prize = ""
+_draw_at = None
 _shutdown_at = None
 _shutdown_label = ""
 _shutdown_stop = False
@@ -169,8 +171,11 @@ def room_caption(state):
 
 def mark_active(active):
     global _active, _paused, _restart, _current_room, _switch_busy, _switch_armed
+    global _prize, _draw_at
     with _lock:
         _active = active
+        _prize = ""
+        _draw_at = None
         if active:
             _current_room = ""
         else:
@@ -180,6 +185,86 @@ def mark_active(active):
             _switch_armed = False
 
 
+_PRIZE_CUT = (
+    "参考价", "参与任务", "一键发表", "去发表", "一键评论", "发表评论",
+    "已达成", "未达成", "请勿离开", "勿离开", "等待开奖", "人已参与",
+    "抽奖资格", "无门槛", "开始观看", "加入粉丝团",
+)
+
+
+def prize_caption(content):
+    """从福袋详情文字里取出奖品名。认不出时用「福袋」。"""
+    text = re.sub(r"\s+", "", content or "")
+    if not text:
+        return "福袋"
+    text = re.sub(r"^\d{1,2}[:：]\d{2}后开奖", "", text)
+    text = re.sub(r"^\d{1,2}分\d{1,2}秒后开奖", "", text)
+    text = re.sub(r"^后开奖", "", text)
+    while text.startswith("超级福袋") or text.startswith("福袋奖品"):
+        for prefix in ("超级福袋", "福袋奖品"):
+            if text.startswith(prefix):
+                text = text[len(prefix):]
+    cut = len(text)
+    for marker in _PRIZE_CUT:
+        index = text.find(marker)
+        if index > 0:
+            cut = min(cut, index)
+    price = re.search(r"价值\s*[￥¥]?\d", text)
+    if price and price.start() > 0:
+        cut = min(cut, price.start())
+    text = text[:cut]
+    text = re.sub(r"\d{1,2}[:：]\d{2}", "", text)
+    text = re.sub(r"[￥¥]\s*\d+(?:[,，]\d{3})*(?:\.\d+)?", "", text)
+    text = re.sub(r"\d+(?:\.\d+)?元", "", text)
+    text = re.sub(r"共\d+[个份件]", "", text)
+    text = re.sub(r"\d+[个份]$", "", text)
+    text = re.sub(r"后开奖$", "", text)
+    text = text.replace("参考价", "")
+    text = re.sub(r"^[^\w\u4e00-\u9fff【】\[\]（）()]+|[^\w\u4e00-\u9fff【】\[\]（）()]+$", "", text)
+    text = text.strip()
+    if len(text) < 2 or text.isdigit():
+        return "福袋"
+    if len(text) > 22:
+        return text[:22] + "…"
+    return text
+
+
+def set_draw(prize, deadline):
+    """参与成功后记下奖品和开奖时间。界面用这个倒计时。"""
+    global _prize, _draw_at
+    text = str(prize or "").strip() or "福袋"
+    when = float(deadline)
+    with _lock:
+        _prize = text
+        _draw_at = when
+
+
+def clear_draw():
+    """开奖结束、换房或停止时收起奖品。"""
+    global _prize, _draw_at
+    with _lock:
+        if not _prize and _draw_at is None:
+            return
+        _prize = ""
+        _draw_at = None
+
+
+def draw_clock(deadline, now=None):
+    """开奖倒计时。到点是（即将开奖, 空），否则是（02:31, 后开奖）。"""
+    now = time.time() if now is None else now
+    remain = float(deadline) - now
+    if remain <= 0:
+        return "即将开奖", ""
+    total = int(remain)
+    minutes, seconds = divmod(total, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        clock = f"{hours:d}:{minutes:02d}:{seconds:02d}"
+    else:
+        clock = f"{minutes:02d}:{seconds:02d}"
+    return clock, "后开奖"
+
+
 def snapshot():
     with _lock:
         return {
@@ -187,6 +272,8 @@ def snapshot():
             "paused": _paused,
             "room": _current_room,
             "switch_to": _switch_to or "",
+            "prize": _prize,
+            "draw_at": _draw_at,
         }
 
 

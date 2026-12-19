@@ -2,6 +2,7 @@
 
 这里不识别文字，也不点击。
 """
+import time
 from io import BytesIO
 
 import numpy as np
@@ -9,6 +10,31 @@ from PIL import Image
 
 from douyin_guaji.adb import adb, normalize_png_bytes, run
 from douyin_guaji.paths import PIC_DIR, TARGET_PIC_DIR
+
+# exec-out 把整张图从 adb.exe 的标准输出拉回来。这条通道在 Windows 上跑久了会把
+# adb.exe 打崩并弹出程序错误，崩过之后先改走文件拉取。
+_exec_out_skip_until = 0.0
+_exec_out_crashes = 0
+
+
+def _exec_out_allowed():
+    return time.monotonic() >= _exec_out_skip_until
+
+
+def _note_exec_out_ok():
+    global _exec_out_crashes
+    _exec_out_crashes = 0
+
+
+def _note_exec_out_crash():
+    global _exec_out_skip_until, _exec_out_crashes
+    _exec_out_crashes += 1
+    pause = 180 if _exec_out_crashes < 3 else 60 * 60
+    _exec_out_skip_until = time.monotonic() + pause
+    if _exec_out_crashes == 1:
+        print("截图时 adb.exe 崩溃，暂时改用拉取，减少报错弹窗")
+    elif _exec_out_crashes == 3:
+        print("截图通道连续崩溃，一小时内改为拉取屏幕")
 
 
 class Screen:
@@ -76,30 +102,47 @@ class Screen:
         self._set_frame_from_bytes(data)
         return True
 
+    def _capture_exec_out(self, device_id):
+        """一次把屏幕拉回来。这条通道崩溃过就先停用。"""
+        if not _exec_out_allowed():
+            return None
+        result = run(
+            ["adb", "-s", device_id, "exec-out", "screencap", "-p"],
+            capture=True,
+            timeout=15,
+        )
+        code = result.returncode
+        if code is not None and code < 0:
+            _note_exec_out_crash()
+            return None
+        if code == 0 and result.stdout and len(result.stdout) > 1000:
+            _note_exec_out_ok()
+            return result.stdout
+        return None
+
     def get_screenshot(self, device_id, path="pic", _retry=True):
         """截图。优先 exec-out 一次拉回，失败再退回 shell+pull。"""
         save_dir = PIC_DIR if path == "pic" else TARGET_PIC_DIR
         save_dir.mkdir(parents=True, exist_ok=True)
         self._invalidate_frame()
         try:
-            result = run(
-                ["adb", "-s", device_id, "exec-out", "screencap", "-p"],
-                capture=True,
-            )
-            if result.returncode == 0 and result.stdout and len(result.stdout) > 1000:
-                self._save_screenshot_bytes(result.stdout, save_dir)
-                print("获取屏幕截图")
-                return True
-            raise RuntimeError("exec-out 截图失败")
+            data = self._capture_exec_out(device_id)
+            if not data:
+                raise RuntimeError("exec-out 截图失败")
+            self._save_screenshot_bytes(data, save_dir)
+            print("获取屏幕截图")
+            return True
         except Exception:
             try:
                 adb(
                     ["adb", "-s", device_id, "shell", "screencap", "-p", "/sdcard/DCIM/screenshot.png"],
                     check=True,
+                    timeout=20,
                 )
                 adb(
                     ["adb", "-s", device_id, "pull", "/sdcard/DCIM/screenshot.png", str(save_dir)],
                     check=True,
+                    timeout=20,
                 )
                 self._load_frame_from_disk()
                 print("获取屏幕截图")
@@ -108,12 +151,16 @@ class Screen:
                 if not _retry:
                     print("获取屏幕截图失败")
                     return False
-                adb(["adb", "-s", device_id, "shell", "screencap", "-p", "/sdcard/DCIM/screenshot1.png"])
+                adb(
+                    ["adb", "-s", device_id, "shell", "screencap", "-p", "/sdcard/DCIM/screenshot1.png"],
+                    timeout=20,
+                )
                 adb(
                     [
                         "adb", "-s", device_id, "shell", "mv",
                         "/sdcard/DCIM/screenshot1.png", "/sdcard/DCIM/screenshot.png",
-                    ]
+                    ],
+                    timeout=15,
                 )
                 return self.get_screenshot(device_id, path, _retry=False)
 
@@ -147,12 +194,9 @@ class Screen:
         timepic = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
         reward_path = PIC_DIR / f"{timepic}.png"
         try:
-            result = run(
-                ["adb", "-s", device_id, "exec-out", "screencap", "-p"],
-                capture=True,
-            )
-            if result.returncode == 0 and result.stdout and len(result.stdout) > 1000:
-                reward_path.write_bytes(normalize_png_bytes(result.stdout))
+            data = self._capture_exec_out(device_id)
+            if data:
+                reward_path.write_bytes(normalize_png_bytes(data))
                 print("中奖了，点击领奖，保存中奖图片{}.png".format(timepic))
                 return
         except Exception:
@@ -160,10 +204,15 @@ class Screen:
         adb(
             ["adb", "-s", device_id, "shell", "screencap", "-p", "/sdcard/DCIM/screenshot.png"],
             check=True,
+            timeout=20,
         )
         adb(
             ["adb", "-s", device_id, "pull", "/sdcard/DCIM/screenshot.png", str(reward_path)],
             check=True,
+            timeout=20,
         )
-        adb(["adb", "-s", device_id, "shell", "rm", "/sdcard/DCIM/screenshot.png"])
+        adb(
+            ["adb", "-s", device_id, "shell", "rm", "/sdcard/DCIM/screenshot.png"],
+            timeout=15,
+        )
         print("中奖了，点击领奖，保存中奖图片{}.png".format(timepic))

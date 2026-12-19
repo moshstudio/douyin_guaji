@@ -639,24 +639,6 @@ class Sight:
             return True
         return False
 
-    def check_have_comment(self):
-        """判断是否有留评页面"""
-        self.cut_pic(66, 2150, 620, 2220, '', 'input_comment')
-        input_comment = self.vision.analyse_pic_word('input_comment')
-        if "恶言" in input_comment:
-            print("当前可以添加评论")
-            return True
-        return False
-
-    def check_can_send_comment(self):
-        """判断是否有可以发送评论"""
-        self.cut_pic(880, 2130, 1050, 2240, '', 'send_comment')
-        send_comment = self.vision.analyse_pic_word('send_comment')
-        if "发送" in send_comment:
-            print("当前可以发送评论")
-            return True
-        return False
-
     def cut_pic(self, x_top=1, y_top=1, x_bottom=2, y_bottom=2, target='', cut_pic_name=''):
         """裁剪图片方法"""
         self.screen.cut_pic(
@@ -702,7 +684,7 @@ class Sight:
         return False
 
     def _sheet_top_design(self):
-        """当前截图里挡住上滑的半屏顶边，返回设计分辨率下的纵坐标。没有则返回 None。"""
+        """当前截图里挡住操作的半屏顶边，返回设计分辨率下的纵坐标。没有则返回 None。"""
         top = self._white_sheet_top()
         if top is not None and top >= self.resolution_ratio_y * 0.20:
             top = self._colored_header_top(top)
@@ -1032,7 +1014,8 @@ class Sight:
         """搜索结果内容区的文字。空状态和在播角标共用这一次识别。"""
         height = int(self.resolution_ratio_y)
         width = int(self.resolution_ratio_x)
-        return self.vision.list_ocr_texts(0, int(height * 0.28), width, int(height * 0.92))
+        # 页签大约在 16% 以上。账号名贴在页签下面、直播封面上面，从 28% 起会把这行裁掉。
+        return self.vision.list_ocr_texts(0, int(height * 0.17), width, int(height * 0.92))
 
     def _content_says_no_live(self, texts):
         needles = ("暂无直播", "没有找到", "暂无内容", "暂无相关", "没有相关")
@@ -1048,14 +1031,67 @@ class Sight:
             self.screen.get_screenshot(self.device_id)
         return self._content_says_no_live(self._search_content_texts())
 
+    @staticmethod
+    def _longest_true_run(flags):
+        """最长的一段连续 True。没有就返回 None。"""
+        best = None
+        start = None
+        for index, flag in enumerate(list(flags) + [False]):
+            if flag and start is None:
+                start = index
+            elif not flag and start is not None:
+                if best is None or index - start > best[1] - best[0]:
+                    best = (start, index)
+                start = None
+        return best
+
+    def _shop_product_gutter(self, image):
+        """店铺卡上，直播封面和右侧商品之间的深色竖缝。
+
+        缝在画面偏右，左边是一整块封面。双列直播的中缝更靠中间，这里不把那边当成商品栏。
+        """
+        height, width = image.shape[:2]
+        y0 = int(height * 0.42)
+        y1 = int(height * 0.78)
+        if y1 <= y0:
+            return None
+        lum = image[y0:y1].astype(np.int16).mean(axis=(0, 2))
+        dark = lum < 42
+        gutter = None
+        for start, stop in self._true_runs(dark):
+            run_w = stop - start
+            if not (16 <= run_w <= 100 and start > width * 0.55):
+                continue
+            left = lum[max(0, start - 80):start]
+            right = lum[stop:min(width, stop + 80)]
+            if left.size == 0 or right.size == 0:
+                continue
+            if left.mean() > 55 and right.mean() > 35:
+                gutter = start
+                break
+        return gutter
+
+    @staticmethod
+    def _true_runs(flags):
+        runs = []
+        start = None
+        for index, flag in enumerate(list(flags) + [False]):
+            if flag and start is None:
+                start = index
+            elif not flag and start is not None:
+                runs.append((start, index))
+                start = None
+        return runs
+
     def _find_pink_live_pills(self):
         """按颜色找粉色「直播中」胶囊。
 
-        综合结果里它贴在头像上沿，大约 100×40，整页 OCR 经常认不出。
+        综合结果里它贴在头像上沿，大约 100×40。直播页签封面上是「购物车 + 直播中」，
+        同一台 1080 宽的屏幕上大约 190×60，比头像胶囊宽，整页 OCR 也经常认不出。
         返回 [(说明, 点击x, 点击y), ...]，靠上的在前。头像胶囊的点击点在胶囊下方的头像中心。
+        封面上的胶囊点它自己的中心。点到胶囊下面会落到促销图，打开旁边的商品。
         """
         try:
-            import numpy as np
             from scipy import ndimage
             image = self.screen.get_frame()
         except (OSError, ImportError, ValueError):
@@ -1070,30 +1106,49 @@ class Sight:
         # 实测胶囊约 (240, 40, 130)，和头像粉框、红色封面分开
         mask = (red > 200) & (green < 110) & (blue > 70) & ((red - green) > 90)
         height, width = full_h, full_w
+        gutter = self._shop_product_gutter(image)
         labels, _count = ndimage.label(mask)
         pills = []
+        scale = width / 1080
         for index, slices in enumerate(ndimage.find_objects(labels), start=1):
             if slices is None:
                 continue
             ys, xs = slices
-            pill_h = ys.stop - ys.start
-            pill_w = xs.stop - xs.start
-            if not (70 <= pill_w <= 170 and 28 <= pill_h <= 72):
+            component = labels[ys, xs] == index
+            row_counts = component.sum(axis=1)
+            col_counts = component.sum(axis=0)
+            if row_counts.size == 0 or int(row_counts.max()) < 40 * scale:
                 continue
-            area = int((labels[slices] == index).sum())
-            if area < pill_w * pill_h * 0.5:
+            row_peak = int(row_counts.max())
+            col_peak = int(col_counts.max())
+            row_run = self._longest_true_run(row_counts >= max(12 * scale, int(row_peak * 0.28)))
+            col_run = self._longest_true_run(col_counts >= max(6 * scale, int(col_peak * 0.25)))
+            if row_run is None or col_run is None:
                 continue
-            cx = (xs.start + xs.stop) // 2
-            cy = (ys.start + ys.stop) // 2 + y_min
-            ys_stop = ys.stop + y_min
+            y0, y1 = row_run
+            x0, x1 = col_run
+            pill_h = y1 - y0
+            pill_w = x1 - x0
+            # 头像胶囊大约 100×40。直播页签封面上的「购物车 + 直播中」大约 190×60。
+            if not (70 * scale <= pill_w <= 240 * scale and 28 * scale <= pill_h <= 72 * scale):
+                continue
+            area = int(component[y0:y1, x0:x1].sum())
+            if area < pill_w * pill_h * 0.45:
+                continue
+            cx = xs.start + (x0 + x1) // 2
+            cy = ys.start + (y0 + y1) // 2 + y_min
+            # 右侧商品图上的红块不是直播入口
+            if gutter is not None and cx >= gutter:
+                continue
+            ys_stop = ys.start + y1 + y_min
             # 头像上的胶囊更窄，贴在左上头像里；封面右上角的更宽
-            if pill_w <= 130 and cx < width * 0.45:
+            if pill_w <= 130 * scale and cx < width * 0.45:
                 tap_x = cx
                 tap_y = min(height - 8, ys_stop + pill_h // 2)
                 label = "头像上的直播中"
             else:
                 tap_x = cx
-                tap_y = min(height - 8, cy + pill_h // 2)
+                tap_y = min(height - 8, cy)
                 label = "封面上的直播中"
             pills.append((tap_y, label, tap_x, tap_y))
         pills.sort()
@@ -1440,37 +1495,106 @@ class Sight:
             return top
         return best_y
 
+    def _skin_fraction(self, patch):
+        """一块画面里有多少像皮肤。主播的脸又平又亮，不能当成空白去点。"""
+        red = patch[:, :, 0].astype(np.int16)
+        green = patch[:, :, 1].astype(np.int16)
+        blue = patch[:, :, 2].astype(np.int16)
+        # 橙色领券按钮蓝很少，不能算进脸上
+        skin = (
+            (red > 150) & (red < 256)
+            & (green > 80) & (green < 220)
+            & (blue > 70) & (blue < 200)
+            & (red > green + 12) & (red > blue + 15)
+            & ((red - blue) < 120)
+            & (green + 8 > blue)
+        )
+        if skin.size == 0:
+            return 1.0
+        return float(skin.mean())
+
     def _blank_above_sheet(self, top):
-        """抽屉上沿上方一块比较平的直播画面，用来点空白关闭。返回实际像素。"""
+        """抽屉上沿上方的直播画面，用来点空白关闭。返回实际像素。
+
+        左上头像的空白底、店名和主播的脸都很平，按「最平的一块」去点会点开头像。
+        从画面右侧往左找，躲开这些地方，也躲开又平又亮的彩头页签。
+        """
         frame = self.screen.get_frame()
         height, width = frame.shape[:2]
-        top = self._colored_header_top(top)
-        y1 = max(0, top - 28)
-        y0 = max(int(height * 0.10), y1 - int(height * 0.12))
-        if y1 - y0 < 24:
-            return width // 2, max(int(height * 0.12), top - 80)
-        x0 = int(width * 0.30)
-        x1 = int(width * 0.70)
-        band = frame[y0:y1, x0:x1]
-        best = None
-        window_h, window_w = 28, 36
-        for top_offset in range(0, band.shape[0] - window_h, 8):
-            for left_offset in range(0, band.shape[1] - window_w, 12):
-                patch = band[top_offset:top_offset + window_h, left_offset:left_offset + window_w]
-                values = patch.astype(np.int16)
-                # 彩头和选中页签又平又亮，点上去只会切页签，不会关抽屉。
-                if float(values.mean()) > 175:
-                    continue
-                score = float(values.std())
-                if best is None or score < best[0]:
-                    best = (
-                        score,
-                        x0 + left_offset + window_w // 2,
-                        y0 + top_offset + window_h // 2,
-                    )
-        if best is None:
-            return width // 2, max(int(height * 0.12), y1 - 40)
-        return best[1], best[2]
+        top = int(self._colored_header_top(top))
+        chrome = int(height * 0.18)
+        y_above = max(12, top - 36)
+        if y_above > chrome + 28:
+            span = y_above - chrome
+            click_y = y_above - min(span // 3, int(height * 0.06))
+        else:
+            click_y = y_above
+        click_y = min(click_y, top - 24)
+        click_y = max(int(height * 0.08), click_y)
+        window = 36
+        avatar_x = int(width * 0.24)
+        avatar_y = int(height * 0.18)
+
+        def acceptable(x, y):
+            if y < 0 or x < 0 or y + window >= height or x + window >= width:
+                return False
+            center_x = x + window // 2
+            center_y = y + window // 2
+            # 左上角头像，连同它的空白底
+            if center_x < avatar_x and center_y < avatar_y:
+                return False
+            # 右上角在线人数和直播间关闭
+            if center_x > width * 0.84 and center_y < height * 0.16:
+                return False
+            patch = frame[y:y + window, x:x + window]
+            values = patch.astype(np.int16)
+            mean = float(values.mean())
+            if mean > 168 or mean < 16:
+                return False
+            red = values[:, :, 0]
+            green = values[:, :, 1]
+            blue = values[:, :, 2]
+            # 「5元」「领券」这种橙色按钮，点了会再开一层
+            orange = (red > 190) & (green < 180) & (blue < 140) & (red > green + 40) & (red > blue + 70)
+            if float(orange.mean()) > 0.12:
+                return False
+            # 白底按钮，比如「入会领券」。头像的空白底也是这种白。
+            white = (red > 220) & (green > 220) & (blue > 220)
+            if float(white.mean()) > 0.06:
+                return False
+            if self._skin_fraction(patch) > 0.12:
+                return False
+            # 头发贴着脸，小窗本身不像皮肤，但周围是头
+            around = frame[
+                max(0, y - 40):min(height, y + window + 40),
+                max(0, x - 40):min(width, x + window + 40),
+            ]
+            if self._skin_fraction(around) > 0.08:
+                return False
+            return True
+
+        def scan(y):
+            y = int(y)
+            for x in range(int(width * 0.84) - window, int(width * 0.18), -14):
+                if acceptable(x, y):
+                    return x + window // 2, y + window // 2
+            return None
+
+        rows = [click_y - window // 2]
+        for delta in (-int(height * 0.045), -int(height * 0.09), int(height * 0.035)):
+            shifted = click_y - window // 2 + delta
+            if int(height * 0.08) <= shifted <= top - window - 8:
+                rows.append(shifted)
+        found = []
+        for row in rows:
+            point = scan(row)
+            if point:
+                found.append(point)
+        if found:
+            # 同一侧能点时，优先靠右，离左上头像更远
+            found.sort(key=lambda point: (point[0], point[1]))
+            return found[-1]
+        return int(width * 0.72), max(int(height * 0.10), min(click_y, top - 30))
 
     def _gift_sheet_top(self):
         """礼物列表的顶边。整宽突然变黑，并一直盖到屏幕底部，右下角有「赠送」。
@@ -1661,28 +1785,153 @@ class Sight:
         self.screen.cut_pic((int(width * 0.12), top), (int(width * 0.88), bottom), '', 'attend_button')
         return self.vision.analyse_pic_word('attend_button', 0) or ''
 
-    def check_lucky_draw_result(self):
-        """判定福袋抽奖的结果"""
-        self.screen.get_screenshot(self.device_id)
-        self.cut_pic(350, 655, 740, 755, '', 'lucky_draw_result')  # 没有抽中福袋位置
-        lucky_draw_result = self.vision.analyse_pic_word('lucky_draw_result')
-        if "没有抽中" in lucky_draw_result:
-            self.cut_pic(340, 1200, 730, 1350, '', 'no_award_confirm')  # 我知道了按钮的位置
-            no_award_confirm = self.vision.analyse_pic_word('no_award_confirm')
-            if "我知道了" in no_award_confirm:
-                return 1
+    def draw_result_popup(self):
+        """开奖结果卡片。标题不在固定小框里、弹窗略微上下移动时也能认出来。
+
+        返回 None，或字典 kind、button、agreement_y。
+        kind 为 miss、coupon、unknown、win。
+        button 是 (文字, 像素x, 像素y)，没有认到按钮时为 None。
+        agreement_y 是设计分辨率下「已阅读」那一行的纵坐标，中奖领奖用。
+        只认屏幕中部的大字。左边弹幕里偶尔出现的「没有抽中」不算。
+        2026 年的未中奖卡片标题是「未中奖，好运在路上」，按钮是白底红字「我知道了」。
+        旧卡片仍是「没有抽中 / 没抽中福袋」或「抽中福袋」。
+        """
+        found = self._draw_result_from_band()
+        if found:
+            return found
+        return self._legacy_draw_result_popup()
+
+    def _draw_band_size(self):
+        """开奖卡片用截图像素来定位。分辨率和实际画面不一致时，不能把标题裁到区域外。"""
+        frame = None
+        getter = getattr(self.screen, "get_frame", None)
+        if getter is not None:
+            try:
+                frame = getter()
+            except (OSError, AttributeError, ValueError):
+                frame = None
+        shape = getattr(frame, "shape", None)
+        if shape is not None and len(shape) >= 2 and shape[0] > 1 and shape[1] > 1:
+            return int(shape[1]), int(shape[0])
+        return max(int(self.resolution_ratio_x), 1), max(int(self.resolution_ratio_y), 1)
+
+    def _draw_result_from_band(self):
+        """在卡片常出现的中部区域里找标题和按钮，并带上可点击的中心。"""
+        width, height = self._draw_band_size()
+        regions = self.vision.list_ocr_regions(
+            int(width * 0.12),
+            int(height * 0.10),
+            int(width * 0.88),
+            int(height * 0.78),
+        )
+        items = []
+        for text, left, top, right, bottom in regions:
+            compact = re.sub(r"\s+", "", text or "")
+            if not compact:
+                continue
+            items.append({
+                "text": compact,
+                "cx": (left + right) / 2,
+                "cy": (top + bottom) / 2,
+            })
+
+        def centered(item):
+            return width * 0.28 <= item["cx"] <= width * 0.72
+
+        titles = [item for item in items if centered(item)]
+
+        def lowest(words):
+            found = [item for item in titles if any(word in item["text"] for word in words)]
+            if not found:
+                return None
+            found.sort(key=lambda item: item["cy"])
+            return found[-1]
+
+        # 「没抽中福袋」「未中奖」里也有「抽中」「中奖」，必须先认未中。
+        miss_words = (
+            "未中奖", "没有中奖", "没中奖",
+            "没有抽中", "没抽中", "未抽中",
+            "好运在路上", "送你一个好运气", "擦肩而过", "祝你一句祝福", "很遗憾",
+        )
+        miss = next(
+            (item for item in titles if any(word in item["text"] for word in miss_words)),
+            None,
+        )
+        if miss:
+            coupon = lowest(("领取并使用",))
+            know = lowest(("我知道了", "知道了"))
+            if coupon:
+                kind, button = "coupon", coupon
+            elif know:
+                kind, button = "miss", know
+            else:
+                kind, button = "unknown", None
+            return {
+                "kind": kind,
+                "button": None if button is None else (button["text"], int(button["cx"]), int(button["cy"])),
+                "agreement_y": None,
+            }
+        win_words = ("恭喜你中奖", "恭喜中奖", "恭喜获得", "中奖啦", "抽中福袋")
+        win = next(
+            (item for item in titles if any(word in item["text"] for word in win_words)),
+            None,
+        )
+        if not win:
+            return None
+        agreement = lowest(("已阅读",))
+        agreement_y = None
+        if agreement:
+            agreement_y = int(agreement["cy"] * 2400 / height)
+        claim = lowest(("去领奖", "立即领取", "领取奖品"))
+        return {
+            "kind": "win",
+            "button": None if claim is None else (claim["text"], int(claim["cx"]), int(claim["cy"])),
+            "agreement_y": agreement_y,
+        }
+
+    def _legacy_draw_result_popup(self):
+        """原来的小裁剪。大区域没认出字时，固定位置的卡片仍按旧结果处理。"""
+        self.cut_pic(350, 655, 740, 755, '', 'lucky_draw_result')
+        lucky_draw_result = self.vision.analyse_pic_word('lucky_draw_result') or ""
+        if any(word in lucky_draw_result for word in (
+            "未中奖", "没有中奖", "没中奖", "没有抽中", "没抽中", "未抽中",
+            "好运在路上", "擦肩而过", "祝你一句祝福",
+        )):
+            self.cut_pic(340, 1200, 730, 1350, '', 'no_award_confirm')
+            no_award_confirm = self.vision.analyse_pic_word('no_award_confirm') or ""
+            if "我知道了" in no_award_confirm or "知道了" in no_award_confirm:
+                kind = "miss"
             elif "领取并使用" in no_award_confirm:
-                return 2
-            return 3
-        elif "抽中福袋" in lucky_draw_result:
-            print("恭喜中奖了！")
-            y_value = [1438, 1490]
-            for y in y_value:
-                self.cut_pic(280, y - 30, 660, y + 30, '', 'have_read_user_agreement')  # 已经阅读并同意用户协议
-                have_read_user_agreement = self.vision.analyse_pic_word('have_read_user_agreement')
+                kind = "coupon"
+            else:
+                kind = "unknown"
+            return {"kind": kind, "button": None, "agreement_y": None}
+        if any(word in lucky_draw_result for word in ("抽中福袋", "恭喜你中奖", "恭喜中奖", "恭喜获得")):
+            for y in (1438, 1490):
+                self.cut_pic(280, y - 30, 660, y + 30, '', 'have_read_user_agreement')
+                have_read_user_agreement = self.vision.analyse_pic_word('have_read_user_agreement') or ""
                 if "已阅读" in have_read_user_agreement:
-                    return y
-        return False
+                    return {"kind": "win", "button": None, "agreement_y": y}
+            return {"kind": "win", "button": None, "agreement_y": None}
+        return None
+
+    def check_lucky_draw_result(self):
+        """判定福袋抽奖的结果。1 未中，2 优惠券，3 未中但按钮未知，其它真值是中奖协议行的纵坐标。"""
+        self.screen.get_screenshot(self.device_id)
+        popup = self.draw_result_popup()
+        self._draw_popup = popup
+        if not popup:
+            return False
+        kind = popup["kind"]
+        if kind == "miss":
+            return 1
+        if kind == "coupon":
+            return 2
+        if kind == "unknown":
+            return 3
+        print("恭喜中奖了！")
+        # 没有「已阅读」时也要当成中奖。返回 False 会让这场开奖根本不记入历史。
+        return popup.get("agreement_y") or "win"
 
     def check_have_reward_notice_confirm(self):
         """判断是否有领奖的二次确认提醒"""

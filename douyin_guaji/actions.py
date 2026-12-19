@@ -163,6 +163,24 @@ class Actions:
             "-a", "android.intent.action.VIEW", "-d", url,
         ])
 
+    def show_ime_with_hardware_keyboard(self, device_id, enabled=None):
+        """硬键盘在不在时，要不要把底部输入法弹出来。
+
+        不传 enabled 就只读取。评论输入时关掉，字才能直接进输入框，输入法区域不会盖上来。
+        """
+        if enabled is None:
+            output = command_output(
+                ["adb", "-s", device_id, "shell", "settings", "get", "secure", "show_ime_with_hard_keyboard"],
+                timeout=8,
+            )
+            value = (output or "").strip()
+            return value if value in ("0", "1") else "1"
+        adb([
+            "adb", "-s", device_id, "shell", "settings", "put", "secure",
+            "show_ime_with_hard_keyboard", "1" if enabled else "0",
+        ])
+        return None
+
     def _input_with_yadb(self, device_id, text):
         """把中文直接写进当前输入框。
 

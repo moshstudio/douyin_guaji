@@ -119,11 +119,6 @@ DEFAULT_LIVE_COMMENTS = [
 _DEFAULT_SETTINGS = {
     "contains_want": ["鱼竿", "钓箱", "钓杆", "鱼漂盒", "钓竿"],
     "contains_not_want": ["店铺红包", "窝米", "钓箱趣味贴纸", "鱼线", "钓鱼毛巾", "钻石", "巨物钓线"],
-    "video_comment": [
-        "The video is amazing, liked and recommended!",
-        "Full of creativity, well-produced!",
-        "Deep and meaningful content, so talented!",
-    ],
     "live_comments": list(DEFAULT_LIVE_COMMENTS),
     "random_like": True,
     "random_comment": True,
@@ -172,7 +167,10 @@ PIC_DIR = ROOT / "pic"
 PIC_SAVE_DIR = PIC_DIR / "save"
 TARGET_PIC_DIR = ROOT / "target_pic"
 SETTINGS_PATH = ROOT / "settings.json"
+DRAW_HISTORY_PATH = ROOT / "draw_history.json"
+DRAW_STATS_PATH = ROOT / "draw_stats.json"
 _settings_lock = threading.RLock()
+_history_lock = threading.RLock()
 SCREENSHOT_PATH = PIC_DIR / "screenshot.png"
 
 _log_file = None
@@ -200,6 +198,40 @@ def stop_bundled_adb():
         pass
 
 
+# Windows 单条环境变量上限。超过后 os.environ 赋值会失败，
+# CreateProcess 也会因环境块过大返回 WinError 8（内存资源不足）。
+_ENV_VALUE_LIMIT = 32767
+
+
+def _path_key(entry):
+    return os.path.normcase(os.path.normpath(entry))
+
+
+def _ensure_adb_on_path(adb_dir):
+    """把打包的 adb 目录放到 PATH 最前，并且只保留一份。
+
+    读设置、存设置、建目录都会走到这里。每次都往前拼接的话，PATH 会一直变长，
+    直到超过 Windows 的 32767 字符上限。
+    """
+    directory = os.path.normpath(str(adb_dir))
+    target = _path_key(directory)
+    with _settings_lock:
+        current = os.environ.get("PATH", "")
+        entries = [entry for entry in current.split(os.pathsep) if entry]
+        kept = [entry for entry in entries if _path_key(entry) != target]
+        already_once = (
+            len(entries) == len(kept) + 1
+            and entries
+            and _path_key(entries[0]) == target
+        )
+        if already_once:
+            return
+        updated = directory if not kept else directory + os.pathsep + os.pathsep.join(kept)
+        if len(updated) > _ENV_VALUE_LIMIT:
+            return
+        os.environ["PATH"] = updated
+
+
 def ensure_dirs():
     """只在应用数据目录里建运行目录，不在 exe 旁边生成文件。"""
     exe_dir = _exe_dir()
@@ -210,7 +242,7 @@ def ensure_dirs():
     adb_dir = _bundle_root() / "adb"
     adb_exe = adb_dir / "adb.exe"
     if adb_exe.exists():
-        os.environ["PATH"] = str(adb_dir) + os.pathsep + os.environ.get("PATH", "")
+        _ensure_adb_on_path(adb_dir)
 
 
 def load_setting(key, default=None):
@@ -274,6 +306,166 @@ def save_settings(settings):
         with open(SETTINGS_PATH, "w", encoding="utf-8") as file:
             json.dump(stored, file, indent=4, ensure_ascii=False)
         return SETTINGS_PATH
+
+
+def _clean_history_text(value, limit=80):
+    text = " ".join(str(value or "").split())
+    if len(text) > limit:
+        return text[:limit] + "…"
+    return text
+
+
+def _history_file(path=None):
+    return Path(path) if path is not None else DRAW_HISTORY_PATH
+
+
+def _stats_file(path=None):
+    if path is None:
+        return DRAW_STATS_PATH
+    return Path(path).with_name("draw_stats.json")
+
+
+def empty_draw_stats():
+    return {"total": 0, "win": 0, "miss": 0, "coupon": 0}
+
+
+def draw_stats_from_records(records):
+    stats = empty_draw_stats()
+    for item in records or []:
+        kind = str((item or {}).get("result") or "").strip()
+        if kind not in ("win", "miss", "coupon"):
+            continue
+        stats[kind] += 1
+        stats["total"] += 1
+    return stats
+
+
+def _normalize_draw_stats(data):
+    if not isinstance(data, dict):
+        return None
+    stats = empty_draw_stats()
+    try:
+        stats["win"] = max(0, int(data.get("win") or 0))
+        stats["miss"] = max(0, int(data.get("miss") or 0))
+        stats["coupon"] = max(0, int(data.get("coupon") or 0))
+        stats["total"] = max(0, int(data.get("total") or 0))
+    except (TypeError, ValueError):
+        return None
+    counted = stats["win"] + stats["miss"] + stats["coupon"]
+    if stats["total"] < counted:
+        stats["total"] = counted
+    return stats
+
+
+def _merge_draw_stats(stored, counted):
+    if stored is None:
+        return dict(counted)
+    return {
+        "total": max(stored["total"], counted["total"]),
+        "win": max(stored["win"], counted["win"]),
+        "miss": max(stored["miss"], counted["miss"]),
+        "coupon": max(stored["coupon"], counted["coupon"]),
+    }
+
+
+def _read_draw_stats(path=None):
+    stats_path = _stats_file(path)
+    if not stats_path.is_file():
+        return None
+    try:
+        with open(stats_path, "r", encoding="utf-8") as file:
+            data = json.load(file)
+    except (OSError, json.JSONDecodeError):
+        return None
+    return _normalize_draw_stats(data)
+
+
+def _write_draw_stats(stats, path=None):
+    stats_path = _stats_file(path)
+    stats_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(stats_path, "w", encoding="utf-8") as file:
+        json.dump(stats, file, indent=2, ensure_ascii=False)
+    return stats
+
+
+def load_draw_history(path=None):
+    """读开奖历史。文件按时间从早到晚排列。"""
+    path = Path(path) if path is not None else DRAW_HISTORY_PATH
+    with _history_lock:
+        if not path.is_file():
+            return []
+        try:
+            with open(path, "r", encoding="utf-8") as file:
+                data = json.load(file)
+        except (OSError, json.JSONDecodeError):
+            return []
+    if not isinstance(data, list):
+        return []
+    records = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("result") or "").strip()
+        if kind not in ("win", "miss", "coupon"):
+            continue
+        records.append({
+            "time": _clean_history_text(item.get("time"), 32),
+            "room": _clean_history_text(item.get("room")),
+            "prize": _clean_history_text(item.get("prize")),
+            "result": kind,
+        })
+    return records
+
+
+def load_draw_stats(path=None):
+    """读累计开奖统计。清空明细后，这里的场次还在。"""
+    path = _history_file(path)
+    with _history_lock:
+        counted = draw_stats_from_records(load_draw_history(path))
+        return _merge_draw_stats(_read_draw_stats(path), counted)
+
+
+def clear_draw_history(path=None):
+    """清空开奖明细。累计统计先写下来，再删记录。"""
+    path = _history_file(path)
+    with _history_lock:
+        stats = _merge_draw_stats(
+            _read_draw_stats(path),
+            draw_stats_from_records(load_draw_history(path)),
+        )
+        _write_draw_stats(stats, path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as file:
+            json.dump([], file)
+        return []
+
+
+def append_draw_history(record, path=None):
+    """追加一场开奖。历史全部保留，直到用户手动清空。"""
+    path = _history_file(path)
+    kind = str(record.get("result") or "").strip()
+    if kind not in ("win", "miss", "coupon"):
+        return load_draw_history(path)
+    item = {
+        "time": _clean_history_text(record.get("time"), 32),
+        "room": _clean_history_text(record.get("room")),
+        "prize": _clean_history_text(record.get("prize")),
+        "result": kind,
+    }
+    with _history_lock:
+        records = load_draw_history(path)
+        stats = _merge_draw_stats(
+            _read_draw_stats(path),
+            draw_stats_from_records(records),
+        )
+        records.append(item)
+        stats[kind] += 1
+        stats["total"] += 1
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as file:
+            json.dump(records, file, indent=2, ensure_ascii=False)
+        _write_draw_stats(stats, path)
+        return records
 
 
 def ocr_model_dirs():
